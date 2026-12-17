@@ -1,0 +1,5 @@
+/natura2000
+/natura2000.exe
+/dist/
+*.test
+coverage.out

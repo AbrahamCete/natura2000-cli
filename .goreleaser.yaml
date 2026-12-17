@@ -1,0 +1,33 @@
+version: 2
+
+project_name: natura2000-cli
+
+before:
+  hooks:
+    - go vet ./...
+    - go test -race -count=1 ./...
+
+builds:
+  - id: natura2000
+    main: ./cmd/natura2000
+    binary: natura2000
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+
+archives:
+  - formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+
+checksum:
+  name_template: checksums.txt
