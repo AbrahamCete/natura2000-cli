@@ -37,6 +37,9 @@ type SourceInfo struct {
 	Service           string `json:"service"`
 	URL               string `json:"url"`
 	License           string `json:"license"`
+	LicenseURL        string `json:"license_url,omitempty"`
+	ReuseNoticeURL    string `json:"reuse_notice_url,omitempty"`
+	Note              string `json:"note,omitempty"`
 	LocalTestOverride bool   `json:"local_test_override,omitempty"`
 }
 
@@ -140,19 +143,19 @@ type LayerCheck struct {
 // precedence), true when both layers completed untruncated with at least one match, and false only when
 // both layers completed with verified 0 matches. Positive matches remain visible in MatchedLayers and Layers.
 type CheckPointResult struct {
-	QueryLat               float64      `json:"query_lat"`
-	QueryLon               float64      `json:"query_lon"`
-	ToleranceM             int          `json:"tolerance_m"`
-	QueryBBoxCRS84         [4]float64   `json:"query_bbox_crs84"`
-	RetrievedAt            string       `json:"retrieved_at"`
-	HasProtectedMatches    *bool        `json:"has_protected_matches"`
-	InProtectedBBoxMatches int          `json:"in_protected_bbox_matches"`
-	MatchedLayers          []string     `json:"matched_layers"`
-	TruncatedLayers        []string     `json:"truncated_layers,omitempty"`
-	Layers                 []LayerCheck `json:"layers"`
-	Warnings               []string     `json:"warnings,omitempty"`
-	Disclaimer             string       `json:"disclaimer"`
-	Source                 SourceInfo   `json:"source"`
+	QueryLat            float64      `json:"query_lat"`
+	QueryLon            float64      `json:"query_lon"`
+	ToleranceM          int          `json:"tolerance_m"`
+	QueryBBoxCRS84      [4]float64   `json:"query_bbox_crs84"`
+	RetrievedAt         string       `json:"retrieved_at"`
+	HasProtectedMatches *bool        `json:"has_protected_matches"`
+	MatchedLayerCount   int          `json:"matched_layer_count"`
+	MatchedLayers       []string     `json:"matched_layers"`
+	TruncatedLayers     []string     `json:"truncated_layers,omitempty"`
+	Layers              []LayerCheck `json:"layers"`
+	Warnings            []string     `json:"warnings,omitempty"`
+	Disclaimer          string       `json:"disclaimer"`
+	Source              SourceInfo   `json:"source"`
 }
 
 // SearchResult is the response for attribute searches on RN2000:rn2000_2024 or ENP:enp_2024.

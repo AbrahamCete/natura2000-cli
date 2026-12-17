@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,6 +35,11 @@ const (
 	maxInputQueueBytes          = 8 << 20 // 8 MiB aggregate queued stdin bytes
 	maxJSONValidationDepth      = 64
 	maxJSONValidationTokens     = 500_000
+	defaultRateInterval         = 100 * time.Millisecond
+	defaultRateBurst            = 2
+	defaultMaxThrottleWait      = 5 * time.Second
+	defaultBlockedCooldown      = 5 * time.Second
+	maxUpstreamCooldown         = 60 * time.Second
 )
 
 var supportedProtocolVersions = map[string]bool{
@@ -98,6 +105,9 @@ type serveOptions struct {
 	eofDrainTimeout      time.Duration
 	writeShutdownTimeout time.Duration
 	maxResponseFrame     int
+	rateInterval         time.Duration
+	rateBurst            int
+	maxThrottleWait      time.Duration
 }
 
 func defaultServeOptions() serveOptions {
@@ -106,7 +116,135 @@ func defaultServeOptions() serveOptions {
 		eofDrainTimeout:      eofDrainTimeout,
 		writeShutdownTimeout: defaultWriteShutdownTimeout,
 		maxResponseFrame:     maxFrameBytes,
+		rateInterval:         defaultRateInterval,
+		rateBurst:            defaultRateBurst,
+		maxThrottleWait:      defaultMaxThrottleWait,
 	}
+}
+
+type toolRateLimiter struct {
+	mu              sync.Mutex
+	interval        time.Duration
+	burst           int
+	maxThrottleWait time.Duration
+	nextSlot        time.Time
+	cooldownUntil   time.Time
+}
+
+func newToolRateLimiter(interval time.Duration, burst int, maxThrottleWait time.Duration) *toolRateLimiter {
+	if interval <= 0 {
+		interval = defaultRateInterval
+	}
+	if burst < 1 {
+		burst = defaultRateBurst
+	}
+	if maxThrottleWait <= 0 {
+		maxThrottleWait = defaultMaxThrottleWait
+	}
+	return &toolRateLimiter{
+		interval:        interval,
+		burst:           burst,
+		maxThrottleWait: maxThrottleWait,
+	}
+}
+
+func (rl *toolRateLimiter) wait(ctx context.Context) error {
+	for {
+		now := time.Now()
+		rl.mu.Lock()
+		if now.Before(rl.cooldownUntil) {
+			rem := rl.cooldownUntil.Sub(now)
+			dl, hasDL := ctx.Deadline()
+			if rem > rl.maxThrottleWait || (hasDL && now.Add(rem).After(dl)) {
+				secs := int(math.Ceil(rem.Seconds()))
+				if secs < 1 {
+					secs = 1
+				}
+				rl.mu.Unlock()
+				return &iepnb.UpstreamError{
+					StatusCode: http.StatusTooManyRequests,
+					Blocked:    true,
+					RetryAfter: strconv.Itoa(secs),
+					Message:    "upstream rate-limit cooldown active; retry after cooldown expires",
+				}
+			}
+			rl.mu.Unlock()
+			timer := time.NewTimer(rem)
+			select {
+			case <-timer.C:
+				continue
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			}
+		}
+
+		// Token-bucket pacing: allow burst slots immediately, then pace by rl.interval.
+		floor := now.Add(-time.Duration(rl.burst-1) * rl.interval)
+		if rl.nextSlot.Before(floor) {
+			rl.nextSlot = floor
+		}
+		var waitDur time.Duration
+		if rl.nextSlot.After(now) {
+			waitDur = rl.nextSlot.Sub(now)
+		}
+		rl.nextSlot = rl.nextSlot.Add(rl.interval)
+		rl.mu.Unlock()
+
+		if waitDur <= 0 {
+			return nil
+		}
+		timer := time.NewTimer(waitDur)
+		select {
+		case <-timer.C:
+			return nil
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		}
+	}
+}
+
+func (rl *toolRateLimiter) recordUpstreamError(err error) {
+	var upErr *iepnb.UpstreamError
+	if !errors.As(err, &upErr) || !upErr.Blocked {
+		return
+	}
+	cooldown := parseCooldownDuration(upErr.RetryAfter, time.Now())
+	until := time.Now().Add(cooldown)
+	rl.mu.Lock()
+	if until.After(rl.cooldownUntil) {
+		rl.cooldownUntil = until
+	}
+	rl.mu.Unlock()
+}
+
+func parseCooldownDuration(retryAfter string, now time.Time) time.Duration {
+	ra := strings.TrimSpace(retryAfter)
+	if ra == "" {
+		return defaultBlockedCooldown
+	}
+	if secs, err := strconv.ParseInt(ra, 10, 64); err == nil {
+		if secs <= 0 {
+			return defaultBlockedCooldown
+		}
+		d := time.Duration(secs) * time.Second
+		if d > maxUpstreamCooldown {
+			return maxUpstreamCooldown
+		}
+		return d
+	}
+	if t, err := http.ParseTime(ra); err == nil {
+		d := t.Sub(now)
+		if d <= 0 {
+			return defaultBlockedCooldown
+		}
+		if d > maxUpstreamCooldown {
+			return maxUpstreamCooldown
+		}
+		return d
+	}
+	return defaultBlockedCooldown
 }
 
 // ServeStdio runs a strictly read-only MCP JSON-RPC 2.0 server over stdin/stdout.
@@ -197,18 +335,32 @@ func (q *boundedFrameQueue) pop(ctx context.Context) (readEvent, bool, bool) {
 }
 
 type boundedWriterQueue struct {
-	mu          sync.Mutex
-	items       []writeItem
-	queuedBytes int
-	closed      bool
-	hasItem     chan struct{}
-	hasSpace    chan struct{}
+	mu            sync.Mutex
+	items         []writeItem
+	queuedBytes   int
+	maxItemBytes  int
+	maxQueueBytes int
+	closed        bool
+	hasItem       chan struct{}
+	hasSpace      chan struct{}
 }
 
 func newBoundedWriterQueue() *boundedWriterQueue {
+	return newBoundedWriterQueueWithLimits(maxFrameBytes, maxWriterQueueBytes)
+}
+
+func newBoundedWriterQueueWithLimits(maxItemBytes, maxQueueBytes int) *boundedWriterQueue {
+	if maxItemBytes <= 0 {
+		maxItemBytes = maxFrameBytes
+	}
+	if maxQueueBytes <= 0 {
+		maxQueueBytes = maxWriterQueueBytes
+	}
 	return &boundedWriterQueue{
-		hasItem:  make(chan struct{}, 1),
-		hasSpace: make(chan struct{}, 1),
+		maxItemBytes:  maxItemBytes,
+		maxQueueBytes: maxQueueBytes,
+		hasItem:       make(chan struct{}, 1),
+		hasSpace:      make(chan struct{}, 1),
 	}
 }
 
@@ -218,9 +370,13 @@ func (q *boundedWriterQueue) tryPush(item writeItem) (admitted bool, closed bool
 	if q.closed {
 		return false, true
 	}
-	if len(q.items) == 0 || (len(q.items) < writerQueueCapacity && q.queuedBytes+len(item.payload) <= maxWriterQueueBytes) {
+	sz := len(item.payload)
+	if sz > q.maxItemBytes || sz > q.maxQueueBytes {
+		return false, false
+	}
+	if len(q.items) < writerQueueCapacity && q.queuedBytes+sz <= q.maxQueueBytes {
 		q.items = append(q.items, item)
-		q.queuedBytes += len(item.payload)
+		q.queuedBytes += sz
 		signalNonBlocking(q.hasItem)
 		return true, false
 	}
@@ -310,7 +466,7 @@ func serveStdio(ctx context.Context, client *iepnb.Client, version string, stdin
 		return fatalWriteErr
 	}
 
-	outQ := newBoundedWriterQueue()
+	outQ := newBoundedWriterQueueWithLimits(opts.maxResponseFrame, maxWriterQueueBytes)
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
@@ -340,28 +496,68 @@ func serveStdio(ctx context.Context, client *iepnb.Client, version string, stdin
 		}
 	}
 
-	encodeResponse := func(resp rpcResponse) ([]byte, error) {
+	encodeRawFrame := func(resp rpcResponse) ([]byte, error) {
 		var buf bytes.Buffer
 		enc := json.NewEncoder(&buf)
 		enc.SetEscapeHTML(false)
 		if err := enc.Encode(resp); err != nil {
 			return nil, err
 		}
-		payload := escapeJSONDisplayControls(buf.Bytes())
-		if len(payload) > opts.maxResponseFrame {
-			fallback := toolJSONResponse(resp.ID, map[string]any{
+		return escapeJSONDisplayControls(buf.Bytes()), nil
+	}
+
+	maxAllowedFrame := opts.maxResponseFrame
+	if maxAllowedFrame > maxWriterQueueBytes {
+		maxAllowedFrame = maxWriterQueueBytes
+	}
+
+	encodeResponse := func(resp rpcResponse) ([]byte, error) {
+		payload, err := encodeRawFrame(resp)
+		if err != nil {
+			return nil, err
+		}
+		if len(payload) <= maxAllowedFrame {
+			return payload, nil
+		}
+
+		// Method-appropriate fallback: tool results collapse to a compact isError tool payload;
+		// non-tool protocol replies collapse to a compact JSON-RPC -32603 error.
+		var fallback rpcResponse
+		if _, isTool := resp.Result.(toolCallResult); isTool {
+			fallback = toolJSONResponse(resp.ID, map[string]any{
 				"error": map[string]any{
 					"code":    "response_too_large",
-					"message": fmt.Sprintf("tool response exceeded %d-byte frame limit; reduce limit or narrow filters", opts.maxResponseFrame),
+					"message": fmt.Sprintf("tool response exceeded %d-byte frame limit; reduce limit or narrow filters", maxAllowedFrame),
 				},
 			}, true)
-			buf.Reset()
-			enc2 := json.NewEncoder(&buf)
-			enc2.SetEscapeHTML(false)
-			if err := enc2.Encode(fallback); err != nil {
-				return nil, err
+		} else {
+			fallback = rpcResponse{
+				JSONRPC: "2.0",
+				ID:      resp.ID,
+				Error:   &rpcError{Code: -32603, Message: fmt.Sprintf("internal error: response exceeded %d-byte frame limit", maxAllowedFrame)},
 			}
-			payload = escapeJSONDisplayControls(buf.Bytes())
+		}
+		payload, err = encodeRawFrame(fallback)
+		if err != nil {
+			return nil, err
+		}
+		if len(payload) <= maxAllowedFrame {
+			return payload, nil
+		}
+
+		// If even the fallback exceeded maxAllowedFrame (e.g. due to a large echoed ID),
+		// emit a small uncorrelated protocol error and verify its final wire size.
+		uncorr := rpcResponse{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("null"),
+			Error:   &rpcError{Code: -32603, Message: "internal error: response exceeded frame size limit"},
+		}
+		payload, err = encodeRawFrame(uncorr)
+		if err != nil {
+			return nil, err
+		}
+		if len(payload) > maxAllowedFrame {
+			return nil, fmt.Errorf("response frame (%d bytes) exceeds maximum limit (%d bytes)", len(payload), maxAllowedFrame)
 		}
 		return payload, nil
 	}
@@ -372,7 +568,15 @@ func serveStdio(ctx context.Context, client *iepnb.Client, version string, stdin
 		}
 		payload, err := encodeResponse(resp)
 		if err != nil {
+			setWriteErr(err)
+			sessionCancel()
 			return false, err
+		}
+		if len(payload) > outQ.maxItemBytes || len(payload) > outQ.maxQueueBytes {
+			ovErr := fmt.Errorf("response frame (%d bytes) exceeds writer queue limit", len(payload))
+			setWriteErr(ovErr)
+			sessionCancel()
+			return false, ovErr
 		}
 		item := writeItem{payload: payload, onDone: onDone}
 
@@ -437,14 +641,20 @@ func serveStdio(ctx context.Context, client *iepnb.Client, version string, stdin
 				}
 				timer.Reset(newRem)
 			case <-timer.C:
+				var timeoutErr error
+				if eofObserved {
+					timeoutErr = errors.New("timed out draining stdout on EOF")
+				} else {
+					timeoutErr = errors.New("timed out waiting for stdout backpressure")
+				}
+				// Record the delivery failure BEFORE canceling the session so shutdown
+				// never mistakes lost output for a clean exit.
+				setWriteErr(timeoutErr)
 				sessionCancel()
 				if werr := getWriteErr(); werr != nil {
 					return false, werr
 				}
-				if eofObserved {
-					return false, errors.New("timed out draining stdout on EOF")
-				}
-				return false, errors.New("timed out waiting for stdout backpressure")
+				return false, timeoutErr
 			}
 		}
 	}
@@ -459,10 +669,43 @@ func serveStdio(ctx context.Context, client *iepnb.Client, version string, stdin
 
 	var inflightMu sync.Mutex
 	inflight := map[string]inflightEntry{}
+	activeToolCalls := 0
 	var tokenSeq atomic.Uint64
 	sem := make(chan struct{}, maxConcurrentToolCalls)
+	limiter := newToolRateLimiter(opts.rateInterval, opts.rateBurst, opts.maxThrottleWait)
 	var wg sync.WaitGroup
 	initialized := false
+	ready := false
+
+	reserveReplyID := func(idKey string) (tok uint64, release func(), dup bool) {
+		tok = tokenSeq.Add(1)
+		inflightMu.Lock()
+		if _, exists := inflight[idKey]; exists {
+			inflightMu.Unlock()
+			return 0, nil, true
+		}
+		inflight[idKey] = inflightEntry{token: tok}
+		inflightMu.Unlock()
+		var once sync.Once
+		release = func() {
+			once.Do(func() {
+				inflightMu.Lock()
+				if cur, exists := inflight[idKey]; exists && cur.token == tok {
+					delete(inflight, idKey)
+				}
+				inflightMu.Unlock()
+			})
+		}
+		return tok, release, false
+	}
+
+	sendCorrelated := func(resp rpcResponse, release func()) error {
+		enq, err := sendWithCallback(resp, release)
+		if !enq && release != nil {
+			release()
+		}
+		return err
+	}
 
 	waitWorkers := func(budget time.Duration) (timedOut bool) {
 		done := make(chan struct{})
@@ -544,8 +787,11 @@ func serveStdio(ctx context.Context, client *iepnb.Client, version string, stdin
 			default:
 				sessionCancel()
 				outQ.closeAndDropPending()
+				if werr := getWriteErr(); werr != nil {
+					return werr
+				}
 				if ctx.Err() != nil {
-					return getWriteErr()
+					return nil
 				}
 				return errors.New("timed out draining stdout on EOF")
 			}
@@ -573,6 +819,11 @@ func serveStdio(ctx context.Context, client *iepnb.Client, version string, stdin
 			}
 			return errors.New("timed out draining stdout on EOF")
 		}
+	}
+
+	minReplyOverhead := 256
+	if maxAllowedFrame <= 512 {
+		minReplyOverhead = maxAllowedFrame / 2
 	}
 
 	for {
@@ -650,18 +901,27 @@ func serveStdio(ctx context.Context, client *iepnb.Client, version string, stdin
 		// Classify no-ID notifications BEFORE rejecting duplicate keys or hybrid/malformed fields,
 		// so invalid notifications never emit error responses.
 		if !shape.hasID && shape.hasMethod {
-			if shape.dupErr == nil && !shape.hasResultOrError && validateNoDuplicateKeysRecursive(trimmed, 0) == nil {
+			if _, vErr := validateRequestJSON(trimmed); shape.dupErr == nil && !shape.hasResultOrError && vErr == nil {
 				var jrpc, method string
 				if rawJrpc, ok := raw["jsonrpc"]; ok && json.Unmarshal(rawJrpc, &jrpc) == nil && jrpc == "2.0" {
-					if rawMethod, ok := raw["method"]; ok && json.Unmarshal(rawMethod, &method) == nil && method == "notifications/cancelled" {
-						if p, ok := raw["params"]; ok {
-							if key, ok := parseCancelledNotificationParams(p); ok {
-								inflightMu.Lock()
-								if entry, exists := inflight[key]; exists {
-									entry.clientCanceled.Store(true)
-									entry.cancel()
+					if rawMethod, ok := raw["method"]; ok && json.Unmarshal(rawMethod, &method) == nil {
+						switch method {
+						case "notifications/initialized":
+							if initialized {
+								if p, hasP := raw["params"]; !hasP || validateEmptyObjectParams(p) == nil {
+									ready = true
 								}
-								inflightMu.Unlock()
+							}
+						case "notifications/cancelled":
+							if p, ok := raw["params"]; ok {
+								if key, ok := parseCancelledNotificationParams(p); ok {
+									inflightMu.Lock()
+									if entry, exists := inflight[key]; exists && entry.cancel != nil && entry.clientCanceled != nil {
+										entry.clientCanceled.Store(true)
+										entry.cancel()
+									}
+									inflightMu.Unlock()
+								}
 							}
 						}
 					}
@@ -713,11 +973,34 @@ func serveStdio(ctx context.Context, client *iepnb.Client, version string, stdin
 			continue
 		}
 
-		// Never emit an error carrying an active in-flight ID (which could resolve the original
-		// caller's pending request); emit an uncorrelated id:null -32600 error instead.
-		inflightMu.Lock()
-		_, dupInflight := inflight[idKey]
-		inflightMu.Unlock()
+		// Pre-dispatch output budget check for the fully escaped wire representation of ID.
+		// Short-circuits immediately once budget is exceeded without allocating the escaped ID.
+		if escapedJSONWireLenExceeds(trimJSONWhitespace(idRaw), maxAllowedFrame-minReplyOverhead) {
+			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: request id exceeds response frame budget"}}); err != nil {
+				if werr := shutdown(0); werr != nil {
+					return werr
+				}
+				return err
+			}
+			continue
+		}
+
+		// Validate the entire raw request (root keys, extensions, params) in a single pass with
+		// one depth origin (root = 1) and one global token budget before dispatching or doing I/O.
+		valTopKey, valErr := validateRequestJSON(trimmed)
+		if valErr != nil && valTopKey != "params" {
+			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: " + valErr.Error()}}); err != nil {
+				if werr := shutdown(0); werr != nil {
+					return werr
+				}
+				return err
+			}
+			continue
+		}
+
+		// Reserve EVERY valid correlated reply ID (both tool and non-tool, successes and errors)
+		// until stdout write completion or terminal drop. Never emit a correlated error for an active ID.
+		tok, releaseReply, dupInflight := reserveReplyID(idKey)
 		if dupInflight {
 			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: duplicate in-flight request id"}}); err != nil {
 				if werr := shutdown(0); werr != nil {
@@ -730,7 +1013,7 @@ func serveStdio(ctx context.Context, client *iepnb.Client, version string, stdin
 
 		// Reject ambiguous request/response hybrids carrying result or error alongside method.
 		if shape.hasResultOrError {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: request must not contain result or error fields"}}); err != nil {
+			if err := sendCorrelated(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: request must not contain result or error fields"}}, releaseReply); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -739,43 +1022,22 @@ func serveStdio(ctx context.Context, client *iepnb.Client, version string, stdin
 			continue
 		}
 
-		var extErr error
-		for k, v := range raw {
-			if k == "jsonrpc" || k == "method" || k == "id" || k == "params" {
-				continue
-			}
-			if err := validateNoDuplicateKeysRecursive(v, 0); err != nil {
-				extErr = err
-				break
-			}
-		}
-		if extErr != nil {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: " + extErr.Error()}}); err != nil {
+		if valErr != nil && valTopKey == "params" {
+			if serr := sendCorrelated(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid params: " + valErr.Error()}}, releaseReply); serr != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
-				return err
+				return serr
 			}
 			continue
 		}
 
 		params, hasParams := raw["params"]
-		if hasParams {
-			if err := validateNoDuplicateKeysRecursive(params, 0); err != nil {
-				if serr := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid params: " + err.Error()}}); serr != nil {
-					if werr := shutdown(0); werr != nil {
-						return werr
-					}
-					return serr
-				}
-				continue
-			}
-		}
 
 		switch method {
 		case "initialize":
 			if initialized {
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server already initialized"}}); err != nil {
+				if err := sendCorrelated(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server already initialized"}}, releaseReply); err != nil {
 					if werr := shutdown(0); werr != nil {
 						return werr
 					}
@@ -787,7 +1049,7 @@ func serveStdio(ctx context.Context, client *iepnb.Client, version string, stdin
 			if okInit {
 				initialized = true
 			}
-			if err := send(resp); err != nil {
+			if err := sendCorrelated(resp, releaseReply); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -797,7 +1059,7 @@ func serveStdio(ctx context.Context, client *iepnb.Client, version string, stdin
 		case "ping":
 			if hasParams {
 				if err := validateEmptyObjectParams(params); err != nil {
-					if serr := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid ping params: " + err.Error()}}); serr != nil {
+					if serr := sendCorrelated(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid ping params: " + err.Error()}}, releaseReply); serr != nil {
 						if werr := shutdown(0); werr != nil {
 							return werr
 						}
@@ -806,7 +1068,7 @@ func serveStdio(ctx context.Context, client *iepnb.Client, version string, stdin
 					continue
 				}
 			}
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Result: map[string]any{}}); err != nil {
+			if err := sendCorrelated(rpcResponse{JSONRPC: "2.0", ID: idRaw, Result: map[string]any{}}, releaseReply); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -815,7 +1077,16 @@ func serveStdio(ctx context.Context, client *iepnb.Client, version string, stdin
 
 		case "tools/list":
 			if !initialized {
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server not initialized"}}); err != nil {
+				if err := sendCorrelated(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server not initialized"}}, releaseReply); err != nil {
+					if werr := shutdown(0); werr != nil {
+						return werr
+					}
+					return err
+				}
+				continue
+			}
+			if !ready {
+				if err := sendCorrelated(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server awaiting notifications/initialized"}}, releaseReply); err != nil {
 					if werr := shutdown(0); werr != nil {
 						return werr
 					}
@@ -825,7 +1096,7 @@ func serveStdio(ctx context.Context, client *iepnb.Client, version string, stdin
 			}
 			if hasParams {
 				if err := validateToolsListParams(params); err != nil {
-					if serr := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid tools/list params: " + err.Error()}}); serr != nil {
+					if serr := sendCorrelated(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid tools/list params: " + err.Error()}}, releaseReply); serr != nil {
 						if werr := shutdown(0); werr != nil {
 							return werr
 						}
@@ -834,7 +1105,7 @@ func serveStdio(ctx context.Context, client *iepnb.Client, version string, stdin
 					continue
 				}
 			}
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Result: map[string]any{"tools": listTools()}}); err != nil {
+			if err := sendCorrelated(rpcResponse{JSONRPC: "2.0", ID: idRaw, Result: map[string]any{"tools": listTools()}}, releaseReply); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -843,7 +1114,16 @@ func serveStdio(ctx context.Context, client *iepnb.Client, version string, stdin
 
 		case "tools/call":
 			if !initialized {
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server not initialized"}}); err != nil {
+				if err := sendCorrelated(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server not initialized"}}, releaseReply); err != nil {
+					if werr := shutdown(0); werr != nil {
+						return werr
+					}
+					return err
+				}
+				continue
+			}
+			if !ready {
+				if err := sendCorrelated(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server awaiting notifications/initialized"}}, releaseReply); err != nil {
 					if werr := shutdown(0); werr != nil {
 						return werr
 					}
@@ -852,7 +1132,7 @@ func serveStdio(ctx context.Context, client *iepnb.Client, version string, stdin
 				continue
 			}
 			if !hasParams {
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid tools/call params: missing params"}}); err != nil {
+				if err := sendCorrelated(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid tools/call params: missing params"}}, releaseReply); err != nil {
 					if werr := shutdown(0); werr != nil {
 						return werr
 					}
@@ -862,14 +1142,13 @@ func serveStdio(ctx context.Context, client *iepnb.Client, version string, stdin
 			}
 
 			reqCtx, cancel := context.WithTimeout(sessionCtx, opts.toolTimeout)
-			tok := tokenSeq.Add(1)
 			clientCanceled := &atomic.Bool{}
 
 			inflightMu.Lock()
-			if _, dup := inflight[idKey]; dup {
+			if activeToolCalls >= maxInflightToolCalls {
 				inflightMu.Unlock()
 				cancel()
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: duplicate in-flight request id"}}); err != nil {
+				if err := sendCorrelated(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32000, Message: "server busy: too many concurrent tool calls"}}, releaseReply); err != nil {
 					if werr := shutdown(0); werr != nil {
 						return werr
 					}
@@ -877,17 +1156,7 @@ func serveStdio(ctx context.Context, client *iepnb.Client, version string, stdin
 				}
 				continue
 			}
-			if len(inflight) >= maxInflightToolCalls {
-				inflightMu.Unlock()
-				cancel()
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32000, Message: "server busy: too many concurrent tool calls"}}); err != nil {
-					if werr := shutdown(0); werr != nil {
-						return werr
-					}
-					return err
-				}
-				continue
-			}
+			activeToolCalls++
 			inflight[idKey] = inflightEntry{token: tok, cancel: cancel, clientCanceled: clientCanceled}
 			inflightMu.Unlock()
 
@@ -897,66 +1166,65 @@ func serveStdio(ctx context.Context, client *iepnb.Client, version string, stdin
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				var releaseOnce sync.Once
-				releaseID := func() {
-					releaseOnce.Do(func() {
-						inflightMu.Lock()
-						if cur, exists := inflight[idKey]; exists && cur.token == tok {
-							delete(inflight, idKey)
-						}
-						inflightMu.Unlock()
-					})
-				}
 				handedToWriter := false
 				defer func() {
+					inflightMu.Lock()
+					activeToolCalls--
+					inflightMu.Unlock()
 					cancel()
 					if !handedToWriter {
-						releaseID()
+						releaseReply()
 					}
 				}()
+
+				deliver := func(r rpcResponse) {
+					enq, sendErr := sendWithCallback(r, releaseReply)
+					if enq {
+						handedToWriter = true
+						return
+					}
+					if sendErr != nil && !clientCanceled.Load() && ctx.Err() == nil {
+						setWriteErr(sendErr)
+						sessionCancel()
+					}
+				}
 
 				select {
 				case sem <- struct{}{}:
 					defer func() { <-sem }()
 				case <-reqCtx.Done():
 					if !clientCanceled.Load() && sessionCtx.Err() == nil && errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
-						if enq, _ := sendWithCallback(toolJSONResponse(idCopy, map[string]any{
+						deliver(toolJSONResponse(idCopy, map[string]any{
 							"error": map[string]any{
 								"code":    "timeout",
 								"message": "tool call timed out waiting for execution slot",
 							},
-						}, true), releaseID); enq {
-							handedToWriter = true
-						}
+						}, true))
 					}
 					return
 				}
 
-				resp := handleToolCall(reqCtx, client, idCopy, paramsCopy)
+				resp := handleToolCall(reqCtx, client, limiter, idCopy, paramsCopy)
 				if clientCanceled.Load() || sessionCtx.Err() != nil {
 					return
 				}
 				if errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
-					if enq, _ := sendWithCallback(toolJSONResponse(idCopy, map[string]any{
+					deliver(toolJSONResponse(idCopy, map[string]any{
 						"error": map[string]any{
 							"code":    "timeout",
 							"message": "tool call timed out",
 						},
-					}, true), releaseID); enq {
-						handedToWriter = true
-					}
+					}, true))
 					return
 				}
 				if reqCtx.Err() != nil {
 					return
 				}
-				if enq, _ := sendWithCallback(resp, releaseID); enq {
-					handedToWriter = true
-				}
+				deliver(resp)
 			}()
 
 		default:
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32601, Message: fmt.Sprintf("method not found: %s", method)}}); err != nil {
+			if err := sendCorrelated(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32601, Message: fmt.Sprintf("method not found: %s", method)}}, releaseReply); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -1023,13 +1291,59 @@ func readFrames(ctx context.Context, r io.Reader, out *boundedFrameQueue, markEO
 	}
 }
 
+const hexDigitsLower = "0123456789abcdef"
+
+// escapedJSONWireLenExceeds reports whether escapeJSONDisplayControls(raw) would exceed limit bytes,
+// short-circuiting immediately without allocating the escaped buffer.
+func escapedJSONWireLenExceeds(raw []byte, limit int) bool {
+	if limit < 0 {
+		return true
+	}
+	total := 0
+	for i := 0; i < len(raw); {
+		b := raw[i]
+		if b < 0x7f {
+			total++
+			if total > limit {
+				return true
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(raw[i:])
+		if shouldEscapeDisplayRune(r) {
+			total += 6
+		} else {
+			total += size
+		}
+		if total > limit {
+			return true
+		}
+		i += size
+	}
+	return false
+}
+
 func escapeJSONDisplayControls(raw []byte) []byte {
 	var out bytes.Buffer
 	out.Grow(len(raw))
+	var esc [6]byte
+	esc[0] = '\\'
+	esc[1] = 'u'
 	for i := 0; i < len(raw); {
+		b := raw[i]
+		if b < 0x7f {
+			out.WriteByte(b)
+			i++
+			continue
+		}
 		r, size := utf8.DecodeRune(raw[i:])
 		if shouldEscapeDisplayRune(r) {
-			fmt.Fprintf(&out, "\\u%04x", r)
+			esc[2] = hexDigitsLower[(r>>12)&0xf]
+			esc[3] = hexDigitsLower[(r>>8)&0xf]
+			esc[4] = hexDigitsLower[(r>>4)&0xf]
+			esc[5] = hexDigitsLower[r&0xf]
+			out.Write(esc[:])
 		} else {
 			out.Write(raw[i : i+size])
 		}
@@ -1308,99 +1622,160 @@ func parseObjectNoDuplicateKeys(raw []byte) (map[string]json.RawMessage, error) 
 	return fields, nil
 }
 
-// validateNoDuplicateKeysRecursive validates a JSON value in a single streaming pass without
-// recursively copying subtrees, enforcing depth 64, token budget, duplicate keys, and valid UTF-16 surrogates.
-func validateNoDuplicateKeysRecursive(raw []byte, startDepth int) error {
-	trimmed := trimJSONWhitespace(raw)
-	if len(trimmed) == 0 {
-		return errors.New("empty JSON value")
+// validateRequestJSON validates an entire raw JSON-RPC object in a single zero-copy pass:
+// checks unpaired UTF-16 surrogates on EVERY key and value (including root keys), enforces ONE
+// container depth origin (root '{' = 1, max 64), ONE global token budget (500,000), and recursive
+// duplicate-key rejection. Returns the top-level key where a violation occurred ("" for root keys).
+func validateRequestJSON(trimmed []byte) (string, error) {
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return "", errors.New("expected JSON object")
 	}
-	if hasUnpairedUTF16Surrogate(trimmed) {
-		return errors.New("invalid UTF-16 surrogate escape")
-	}
-	type container struct {
+	type frame struct {
 		isObject  bool
 		expectKey bool
 		seen      map[string]struct{}
 	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.UseNumber()
-	var stack []container
+	var stack []frame
 	tokens := 0
+	currentTopKey := ""
 
-	for {
-		tok, err := dec.Token()
-		if errors.Is(err, io.EOF) {
-			if len(stack) != 0 || tokens == 0 {
-				return errors.New("incomplete JSON value")
-			}
-			return nil
-		}
-		if err != nil {
-			return errors.New("invalid JSON value")
-		}
-		tokens++
-		if tokens > maxJSONValidationTokens {
-			return errors.New("JSON token budget exceeded")
-		}
-
-		if d, ok := tok.(json.Delim); ok {
-			switch d {
-			case '{':
-				if len(stack) > 0 && stack[len(stack)-1].isObject {
-					if stack[len(stack)-1].expectKey {
-						return errors.New("expected string key")
-					}
-					stack[len(stack)-1].expectKey = true
-				}
-				if startDepth+len(stack)+1 > maxJSONValidationDepth {
-					return errors.New("JSON nesting depth exceeded")
-				}
-				stack = append(stack, container{isObject: true, expectKey: true, seen: make(map[string]struct{}, 4)})
-			case '[':
-				if len(stack) > 0 && stack[len(stack)-1].isObject {
-					if stack[len(stack)-1].expectKey {
-						return errors.New("expected string key")
-					}
-					stack[len(stack)-1].expectKey = true
-				}
-				if startDepth+len(stack)+1 > maxJSONValidationDepth {
-					return errors.New("JSON nesting depth exceeded")
-				}
-				stack = append(stack, container{isObject: false})
-			case '}':
-				if len(stack) == 0 || !stack[len(stack)-1].isObject || !stack[len(stack)-1].expectKey {
-					return errors.New("unexpected closing brace")
-				}
-				stack = stack[:len(stack)-1]
-			case ']':
-				if len(stack) == 0 || stack[len(stack)-1].isObject {
-					return errors.New("unexpected closing bracket")
-				}
-				stack = stack[:len(stack)-1]
-			}
+	for i := 0; i < len(trimmed); {
+		c := trimmed[i]
+		if isJSONWhitespace(c) || c == ',' || c == ':' {
+			i++
 			continue
 		}
 
-		if len(stack) > 0 && stack[len(stack)-1].isObject {
-			top := &stack[len(stack)-1]
-			if top.expectKey {
-				key, ok := tok.(string)
-				if !ok {
-					return errors.New("expected string key")
+		tokens++
+		if tokens > maxJSONValidationTokens {
+			return currentTopKey, errors.New("JSON token budget exceeded")
+		}
+
+		switch c {
+		case '{':
+			if len(stack) > 0 && stack[len(stack)-1].isObject {
+				if stack[len(stack)-1].expectKey {
+					return currentTopKey, errors.New("expected string key")
 				}
-				if _, dup := top.seen[key]; dup {
-					return fmt.Errorf("duplicate key %q", key)
-				}
-				top.seen[key] = struct{}{}
-				top.expectKey = false
-			} else {
-				top.expectKey = true
+				stack[len(stack)-1].expectKey = true
 			}
-		} else if len(stack) == 0 && tokens > 1 {
-			return errors.New("unexpected trailing tokens")
+			if len(stack)+1 > maxJSONValidationDepth {
+				return currentTopKey, errors.New("JSON nesting depth exceeded")
+			}
+			stack = append(stack, frame{isObject: true, expectKey: true, seen: make(map[string]struct{}, 4)})
+			i++
+
+		case '[':
+			if len(stack) > 0 && stack[len(stack)-1].isObject {
+				if stack[len(stack)-1].expectKey {
+					return currentTopKey, errors.New("expected string key")
+				}
+				stack[len(stack)-1].expectKey = true
+			}
+			if len(stack)+1 > maxJSONValidationDepth {
+				return currentTopKey, errors.New("JSON nesting depth exceeded")
+			}
+			stack = append(stack, frame{isObject: false})
+			i++
+
+		case '}':
+			if len(stack) == 0 || !stack[len(stack)-1].isObject || !stack[len(stack)-1].expectKey {
+				return currentTopKey, errors.New("unexpected closing brace")
+			}
+			stack = stack[:len(stack)-1]
+			if len(stack) == 1 {
+				currentTopKey = ""
+			}
+			i++
+
+		case ']':
+			if len(stack) == 0 || stack[len(stack)-1].isObject {
+				return currentTopKey, errors.New("unexpected closing bracket")
+			}
+			stack = stack[:len(stack)-1]
+			if len(stack) == 1 {
+				currentTopKey = ""
+			}
+			i++
+
+		case '"':
+			start := i
+			i++
+			hasEscape := false
+			for i < len(trimmed) {
+				ch := trimmed[i]
+				if ch == '\\' {
+					hasEscape = true
+					i += 2
+					continue
+				}
+				if ch == '"' {
+					i++
+					break
+				}
+				i++
+			}
+			rawStr := trimmed[start:i]
+			if hasEscape && hasUnpairedUTF16Surrogate(rawStr) {
+				if len(stack) == 1 && stack[0].expectKey {
+					return "", errors.New("invalid UTF-16 surrogate escape")
+				}
+				return currentTopKey, errors.New("invalid UTF-16 surrogate escape")
+			}
+			if len(stack) > 0 && stack[len(stack)-1].isObject {
+				top := &stack[len(stack)-1]
+				if top.expectKey {
+					var key string
+					if !hasEscape {
+						key = string(rawStr[1 : len(rawStr)-1])
+					} else if err := json.Unmarshal(rawStr, &key); err != nil {
+						return "", errors.New("invalid JSON string key")
+					}
+					if _, dup := top.seen[key]; dup {
+						if len(stack) == 1 {
+							return "", fmt.Errorf("duplicate key %q", key)
+						}
+						return currentTopKey, fmt.Errorf("duplicate key %q", key)
+					}
+					top.seen[key] = struct{}{}
+					top.expectKey = false
+					if len(stack) == 1 {
+						currentTopKey = key
+					}
+				} else {
+					top.expectKey = true
+					if len(stack) == 1 {
+						currentTopKey = ""
+					}
+				}
+			}
+
+		default:
+			// Number, true, false, or null scalar.
+			for i < len(trimmed) {
+				ch := trimmed[i]
+				if isJSONWhitespace(ch) || ch == ',' || ch == '}' || ch == ']' || ch == ':' {
+					break
+				}
+				i++
+			}
+			if len(stack) > 0 && stack[len(stack)-1].isObject {
+				top := &stack[len(stack)-1]
+				if top.expectKey {
+					return currentTopKey, errors.New("expected string key")
+				}
+				top.expectKey = true
+				if len(stack) == 1 {
+					currentTopKey = ""
+				}
+			}
 		}
 	}
+
+	if len(stack) != 0 || tokens == 0 {
+		return "", errors.New("incomplete JSON object")
+	}
+	return "", nil
 }
 
 func validateMetaObject(raw json.RawMessage) error {
@@ -1413,9 +1788,6 @@ func validateMetaObject(raw json.RawMessage) error {
 		return err
 	}
 	for k, v := range fields {
-		if err := validateNoDuplicateKeysRecursive(v, 1); err != nil {
-			return err
-		}
 		if k == "progressToken" && !isValidProgressToken(v) {
 			return errors.New("_meta.progressToken must be a string or number")
 		}
@@ -1497,9 +1869,6 @@ func validateClientCapabilities(raw json.RawMessage) error {
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return errors.New("capabilities must be a JSON object")
 	}
-	if err := validateNoDuplicateKeysRecursive(trimmed, 0); err != nil {
-		return err
-	}
 	fields, err := parseObjectNoDuplicateKeys(trimmed)
 	if err != nil {
 		return err
@@ -1532,6 +1901,16 @@ func validateClientCapabilities(raw json.RawMessage) error {
 		case "experimental":
 			if len(tv) == 0 || tv[0] != '{' {
 				return errors.New("capabilities.experimental must be a JSON object")
+			}
+			expFields, err := parseObjectNoDuplicateKeys(tv)
+			if err != nil {
+				return err
+			}
+			for ek, ev := range expFields {
+				tev := trimJSONWhitespace(ev)
+				if len(tev) == 0 || tev[0] != '{' {
+					return fmt.Errorf("capabilities.experimental.%s must be a JSON object", ek)
+				}
 			}
 		}
 	}
@@ -1572,9 +1951,6 @@ func handleInitialize(id json.RawMessage, version string, rawParams json.RawMess
 	if !okClient || len(trimmedClient) == 0 || trimmedClient[0] != '{' {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: clientInfo must be a JSON object"}}, false
 	}
-	if err := validateNoDuplicateKeysRecursive(trimmedClient, 0); err != nil {
-		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: clientInfo: " + err.Error()}}, false
-	}
 	clientFields, err := parseObjectNoDuplicateKeys(trimmedClient)
 	if err != nil {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: clientInfo: " + err.Error()}}, false
@@ -1586,6 +1962,13 @@ func handleInitialize(id json.RawMessage, version string, rawParams json.RawMess
 	var clientVer string
 	if rv, ok := clientFields["version"]; !ok || len(trimJSONWhitespace(rv)) == 0 || trimJSONWhitespace(rv)[0] != '"' || json.Unmarshal(rv, &clientVer) != nil || strings.TrimSpace(clientVer) == "" {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: clientInfo.version must be a non-empty string"}}, false
+	}
+	if rt, ok := clientFields["title"]; ok {
+		var clientTitle string
+		trt := trimJSONWhitespace(rt)
+		if len(trt) == 0 || trt[0] != '"' || json.Unmarshal(trt, &clientTitle) != nil {
+			return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: clientInfo.title must be a string"}}, false
+		}
 	}
 
 	proto := defaultProtocolVersion
@@ -1707,7 +2090,7 @@ func parseStrictArgs(raw json.RawMessage, allowed map[string]bool) (map[string]j
 	return fields, nil
 }
 
-func decodeNonEmptyString(raw json.RawMessage, name string) (string, error) {
+func decodeSchemaString(raw json.RawMessage, name string, minRunes, maxRunes int) (string, error) {
 	trimmed := trimJSONWhitespace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '"' {
 		return "", fmt.Errorf("argument %q must be a string", name)
@@ -1716,10 +2099,31 @@ func decodeNonEmptyString(raw json.RawMessage, name string) (string, error) {
 	if err := json.Unmarshal(trimmed, &s); err != nil {
 		return "", fmt.Errorf("argument %q must be a string", name)
 	}
+	rc := utf8.RuneCountInString(s)
+	if rc < minRunes || rc > maxRunes {
+		return "", fmt.Errorf("argument %q length must be between %d and %d characters", name, minRunes, maxRunes)
+	}
 	if strings.TrimSpace(s) == "" {
 		return "", fmt.Errorf("argument %q must not be empty", name)
 	}
 	return s, nil
+}
+
+func decodeSchemaEnum(raw json.RawMessage, name string, allowed []string) (string, error) {
+	trimmed := trimJSONWhitespace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '"' {
+		return "", fmt.Errorf("argument %q must be a string", name)
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err != nil {
+		return "", fmt.Errorf("argument %q must be a string", name)
+	}
+	for _, a := range allowed {
+		if s == a {
+			return s, nil
+		}
+	}
+	return "", fmt.Errorf("argument %q must be one of %s", name, strings.Join(allowed, ", "))
 }
 
 func decodeIntegral(raw json.RawMessage, name string, minVal, maxVal int) (int, error) {
@@ -1770,7 +2174,9 @@ func invalidParamsError(id json.RawMessage, msg string) rpcResponse {
 	return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid arguments: " + msg}}
 }
 
-// toolJSONResponse encodes compact JSON (no pretty-print inflation) inside the MCP text content envelope.
+// toolJSONResponse encodes compact JSON (no pretty-print inflation) inside the MCP text content envelope,
+// escaping C1/BiDi display controls inside the inner JSON text too so single-level decoding never exposes
+// raw display controls while preserving exact values on second-level JSON decoding.
 func toolJSONResponse(id json.RawMessage, payload any, isError bool) rpcResponse {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -1778,11 +2184,12 @@ func toolJSONResponse(id json.RawMessage, payload any, isError bool) rpcResponse
 	if err := enc.Encode(payload); err != nil {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32603, Message: "failed to encode tool response"}}
 	}
+	inner := escapeJSONDisplayControls(bytes.TrimRight(buf.Bytes(), "\n"))
 	return rpcResponse{
 		JSONRPC: "2.0",
 		ID:      id,
 		Result: toolCallResult{
-			Content: []toolContent{{Type: "text", Text: strings.TrimRight(buf.String(), "\n")}},
+			Content: []toolContent{{Type: "text", Text: string(inner)}},
 			IsError: isError,
 		},
 	}
@@ -1834,7 +2241,7 @@ func mapDomainError(id json.RawMessage, err error) rpcResponse {
 	}, true)
 }
 
-func handleToolCall(ctx context.Context, client *iepnb.Client, id json.RawMessage, rawParams json.RawMessage) rpcResponse {
+func handleToolCall(ctx context.Context, client *iepnb.Client, limiter *toolRateLimiter, id json.RawMessage, rawParams json.RawMessage) rpcResponse {
 	trimmed := trimJSONWhitespace(rawParams)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid tools/call params: expected JSON object"}}
@@ -1860,6 +2267,13 @@ func handleToolCall(ctx context.Context, client *iepnb.Client, id json.RawMessag
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid tools/call params: name must be a non-empty string"}}
 	}
 	rawArgs := topFields["arguments"]
+
+	paceNetwork := func() error {
+		if limiter == nil {
+			return nil
+		}
+		return limiter.wait(ctx)
+	}
 
 	switch toolName {
 	case "natura2000_list_layers":
@@ -1900,8 +2314,14 @@ func handleToolCall(ctx context.Context, client *iepnb.Client, id json.RawMessag
 		if err := iepnb.ValidateCheckPointOptions(opts); err != nil {
 			return mapDomainError(id, err)
 		}
+		if err := paceNetwork(); err != nil {
+			return mapDomainError(id, err)
+		}
 		res, err := client.CheckPoint(ctx, opts)
 		if err != nil {
+			if limiter != nil {
+				limiter.recordUpstreamError(err)
+			}
 			return mapDomainError(id, err)
 		}
 		return toolJSONResponse(id, res, false)
@@ -1915,19 +2335,19 @@ func handleToolCall(ctx context.Context, client *iepnb.Client, id json.RawMessag
 		}
 		opts := iepnb.SearchRN2000Options{Limit: iepnb.DefaultSearchLimit}
 		if r, ok := fields["query"]; ok {
-			opts.Query, err = decodeNonEmptyString(r, "query")
+			opts.Query, err = decodeSchemaString(r, "query", 1, 100)
 			if err != nil {
 				return invalidParamsError(id, err.Error())
 			}
 		}
 		if r, ok := fields["type"]; ok {
-			opts.Type, err = decodeNonEmptyString(r, "type")
+			opts.Type, err = decodeSchemaEnum(r, "type", iepnb.ValidRN2000Types)
 			if err != nil {
 				return invalidParamsError(id, err.Error())
 			}
 		}
 		if r, ok := fields["scope"]; ok {
-			opts.Scope, err = decodeNonEmptyString(r, "scope")
+			opts.Scope, err = decodeSchemaEnum(r, "scope", iepnb.ValidScopes)
 			if err != nil {
 				return invalidParamsError(id, err.Error())
 			}
@@ -1941,8 +2361,14 @@ func handleToolCall(ctx context.Context, client *iepnb.Client, id json.RawMessag
 		if _, err := iepnb.ValidateSearchRN2000Options(opts); err != nil {
 			return mapDomainError(id, err)
 		}
+		if err := paceNetwork(); err != nil {
+			return mapDomainError(id, err)
+		}
 		res, err := client.SearchRN2000(ctx, opts)
 		if err != nil {
+			if limiter != nil {
+				limiter.recordUpstreamError(err)
+			}
 			return mapDomainError(id, err)
 		}
 		return toolJSONResponse(id, res, false)
@@ -1956,19 +2382,19 @@ func handleToolCall(ctx context.Context, client *iepnb.Client, id json.RawMessag
 		}
 		opts := iepnb.SearchENPOptions{Limit: iepnb.DefaultSearchLimit}
 		if r, ok := fields["query"]; ok {
-			opts.Query, err = decodeNonEmptyString(r, "query")
+			opts.Query, err = decodeSchemaString(r, "query", 1, 100)
 			if err != nil {
 				return invalidParamsError(id, err.Error())
 			}
 		}
 		if r, ok := fields["designation"]; ok {
-			opts.Designation, err = decodeNonEmptyString(r, "designation")
+			opts.Designation, err = decodeSchemaString(r, "designation", 1, 100)
 			if err != nil {
 				return invalidParamsError(id, err.Error())
 			}
 		}
 		if r, ok := fields["scope"]; ok {
-			opts.Scope, err = decodeNonEmptyString(r, "scope")
+			opts.Scope, err = decodeSchemaEnum(r, "scope", iepnb.ValidScopes)
 			if err != nil {
 				return invalidParamsError(id, err.Error())
 			}
@@ -1982,8 +2408,14 @@ func handleToolCall(ctx context.Context, client *iepnb.Client, id json.RawMessag
 		if _, err := iepnb.ValidateSearchENPOptions(opts); err != nil {
 			return mapDomainError(id, err)
 		}
+		if err := paceNetwork(); err != nil {
+			return mapDomainError(id, err)
+		}
 		res, err := client.SearchENP(ctx, opts)
 		if err != nil {
+			if limiter != nil {
+				limiter.recordUpstreamError(err)
+			}
 			return mapDomainError(id, err)
 		}
 		return toolJSONResponse(id, res, false)
@@ -1999,13 +2431,13 @@ func handleToolCall(ctx context.Context, client *iepnb.Client, id json.RawMessag
 		if !okCode {
 			return invalidParamsError(id, "code is required")
 		}
-		code, err := decodeNonEmptyString(rawCode, "code")
+		code, err := decodeSchemaString(rawCode, "code", 2, 32)
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
 		opts := iepnb.SiteLookupOptions{Code: code, Dataset: "all"}
 		if r, ok := fields["dataset"]; ok {
-			opts.Dataset, err = decodeNonEmptyString(r, "dataset")
+			opts.Dataset, err = decodeSchemaEnum(r, "dataset", iepnb.ValidDatasets)
 			if err != nil {
 				return invalidParamsError(id, err.Error())
 			}
@@ -2013,8 +2445,14 @@ func handleToolCall(ctx context.Context, client *iepnb.Client, id json.RawMessag
 		if _, err := iepnb.ValidateSiteLookupOptions(opts); err != nil {
 			return mapDomainError(id, err)
 		}
+		if err := paceNetwork(); err != nil {
+			return mapDomainError(id, err)
+		}
 		res, err := client.GetSite(ctx, opts)
 		if err != nil {
+			if limiter != nil {
+				limiter.recordUpstreamError(err)
+			}
 			return mapDomainError(id, err)
 		}
 		return toolJSONResponse(id, res, false)

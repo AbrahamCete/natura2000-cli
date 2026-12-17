@@ -33,7 +33,12 @@ type cliErrorBody struct {
 
 // WriteError emits a classified error in JSON or human mode and returns the exit code.
 func WriteError(stderr io.Writer, human bool, err error) int {
-	return writeErrorContext(context.Background(), stderr, human, err)
+	return WriteErrorContext(context.Background(), stderr, human, err)
+}
+
+// WriteErrorContext emits a classified error using a cancellation-aware stderr write.
+func WriteErrorContext(ctx context.Context, stderr io.Writer, human bool, err error) int {
+	return writeErrorContext(ctx, stderr, human, err)
 }
 
 func writeErrorContext(ctx context.Context, stderr io.Writer, human bool, err error) int {

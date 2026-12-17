@@ -155,7 +155,7 @@ func TestCQLValidationAndEscaping(t *testing.T) {
 
 	invalid := []string{
 		"", "   ", "%%%", "foo%bar", "foo_bar", "foo*", "foo; DROP TABLE", "foo -- comment",
-		"foo /* x */", "a=b", "(a)", "---", "///", "bad\x00null", "bad\u202ebidi", "bad\xffutf8",
+		"foo /* x */", "a=b", "()", "(a)=b", "---", "///", "bad\x00null", "bad\u202ebidi", "bad\xffutf8",
 		strings.Repeat("a", 101),
 	}
 	for _, bad := range invalid {
@@ -248,8 +248,8 @@ func TestCheckPointTriStateAndConcurrency(t *testing.T) {
 			if res.HasProtectedMatches != nil && *res.HasProtectedMatches != *tt.wantHas {
 				t.Fatalf("HasProtectedMatches=%v, want %v", *res.HasProtectedMatches, *tt.wantHas)
 			}
-			if res.InProtectedBBoxMatches != tt.wantMatchedCnt {
-				t.Fatalf("InProtectedBBoxMatches=%d, want %d", res.InProtectedBBoxMatches, tt.wantMatchedCnt)
+			if res.MatchedLayerCount != tt.wantMatchedCnt {
+				t.Fatalf("MatchedLayerCount=%d, want %d", res.MatchedLayerCount, tt.wantMatchedCnt)
 			}
 			if len(res.TruncatedLayers) != tt.wantTruncated {
 				t.Fatalf("TruncatedLayers=%v, want len %d", res.TruncatedLayers, tt.wantTruncated)

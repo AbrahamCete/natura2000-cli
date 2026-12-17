@@ -50,7 +50,11 @@ func TestMCPLifecycleToolsAndReadOnlyAnnotations(t *testing.T) {
 			_, _ = w.Write([]byte(`{"type":"FeatureCollection","numberMatched":0,"numberReturned":0,"features":[]}`))
 			return
 		}
-		_, _ = w.Write([]byte(`{"type":"FeatureCollection","numberMatched":1,"numberReturned":1,"features":[{"type":"Feature","id":"f1","geometry":null,"properties":{"id_ref":"ES0000024","id_ref_es":"ES0000024","nombre":"Doñana\u202e","figura":"C","desc_figura":"LIC/ZEC + ZEPA","ambito":"Terrestre"}}]}`))
+		if r.URL.Path == "/geoserver/ENP/wfs" {
+			_, _ = w.Write([]byte(`{"type":"FeatureCollection","numberMatched":1,"numberReturned":1,"features":[{"type":"Feature","id":"enp_2024.1","geometry":null,"properties":{"id_ref":"555","id_ref_es":"ES0000024","nombre":"Doñana\u202e","figura":"Parque Nacional","ambito":"Terrestre","es_enp":true}}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"type":"FeatureCollection","numberMatched":1,"numberReturned":1,"features":[{"type":"Feature","id":"rn2000_2024.1","geometry":null,"properties":{"id_ref":"ES0000024","id_ref_es":"ES0000024","nombre":"Doñana\u202e","figura":"C","desc_figura":"LIC/ZEC + ZEPA","ambito":"Terrestre","es_rn2000":true}}]}`))
 	}))
 	defer srv.Close()
 	c := iepnb.NewClient(iepnb.WithBaseURL(srv.URL), iepnb.WithRetryDelay(0))
@@ -58,6 +62,7 @@ func TestMCPLifecycleToolsAndReadOnlyAnnotations(t *testing.T) {
 	lines := []string{
 		`{"jsonrpc":"2.0","id":0,"method":"tools/list"}`, // pre-init rejected
 		initReq,
+		initNotif,
 		`{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`, // double init rejected
 		`{"jsonrpc":"2.0","id":3,"method":"ping"}`,
 		`{"jsonrpc":"2.0","id":4,"method":"tools/list"}`,
@@ -142,6 +147,7 @@ func TestMCPProtocolHardeningChecks(t *testing.T) {
 	deep := strings.Repeat(`{"a":`, 70) + `1` + strings.Repeat(`}`, 70)
 	lines := []string{
 		initReq,
+		initNotif,
 		// Malformed no-ID notifications must emit ZERO responses
 		`{"jsonrpc":"2.0","method":"notifications/initialized","method":"dup"}`,
 		`{"jsonrpc":"2.0","method":"notifications/bogus","result":{}}`,
@@ -210,7 +216,7 @@ func TestMCPIDReservationHeldThroughWriteCompletionAndCollisionEmitsNullID(t *te
 		done <- serveStdio(context.Background(), c, "test", inR, bw, defaultServeOptions())
 	}()
 
-	_, _ = io.WriteString(inW, initReq+"\n")
+	_, _ = io.WriteString(inW, initReq+"\n"+initNotif+"\n")
 	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":77,"method":"tools/call","params":{"name":"natura2000_list_layers","arguments":{}}}`+"\n")
 
 	// Wait until the single writer goroutine is actively blocked writing response for id:77.
@@ -275,7 +281,7 @@ func TestMCPCancellationAndTimeoutSemantics(t *testing.T) {
 		})
 	}()
 
-	_, _ = io.WriteString(inW, initReq+"\n")
+	_, _ = io.WriteString(inW, initReq+"\n"+initNotif+"\n")
 	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":50,"method":"tools/call","params":{"name":"natura2000_search_rn2000","arguments":{}}}`+"\n")
 	<-started
 	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":50,"reason":"user abort"}}`+"\n")
@@ -290,7 +296,7 @@ func TestMCPCancellationAndTimeoutSemantics(t *testing.T) {
 
 	// 2. Server tool deadline emits explicit isError timeout response
 	var out2 bytes.Buffer
-	in2 := strings.NewReader(initReq + "\n" + `{"jsonrpc":"2.0","id":60,"method":"tools/call","params":{"name":"natura2000_search_rn2000","arguments":{}}}` + "\n")
+	in2 := strings.NewReader(initReq + "\n" + initNotif + "\n" + `{"jsonrpc":"2.0","id":60,"method":"tools/call","params":{"name":"natura2000_search_rn2000","arguments":{}}}` + "\n")
 	err := serveStdio(context.Background(), c, "test", in2, &out2, serveOptions{
 		toolTimeout:          80 * time.Millisecond,
 		eofDrainTimeout:      2 * time.Second,
@@ -313,7 +319,7 @@ func TestMCPResponseFrameSizeCap(t *testing.T) {
 	c := iepnb.NewClient(iepnb.WithBaseURL(srv.URL), iepnb.WithRetryDelay(0))
 
 	var out bytes.Buffer
-	in := strings.NewReader(initReq + "\n" + `{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"natura2000_get_site","arguments":{"code":"ES0000024","dataset":"rn2000"}}}` + "\n")
+	in := strings.NewReader(initReq + "\n" + initNotif + "\n" + `{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"natura2000_get_site","arguments":{"code":"ES0000024","dataset":"rn2000"}}}` + "\n")
 	opts := defaultServeOptions()
 	opts.maxResponseFrame = 512
 	if err := serveStdio(context.Background(), c, "test", in, &out, opts); err != nil {

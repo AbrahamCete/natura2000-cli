@@ -121,7 +121,11 @@ func TestCLICommandsDataHumanSanitizationAndNotFound(t *testing.T) {
 		}
 		// Include ANSI CSI, 8-bit C1 CSI, and BiDi override in upstream name to verify sanitization.
 		dirtyName := "\x1b[31mDoñana\x1b[0m\u009b2J\u202e"
-		_, _ = w.Write([]byte(`{"type":"FeatureCollection","numberMatched":1,"numberReturned":1,"features":[{"type":"Feature","id":"rn.1","geometry":null,"properties":{"id_ref":"ES0000024","id_ref_es":"ES0000024","nombre":` + mustJSON(dirtyName) + `,"figura":"C","desc_figura":"LIC/ZEC + ZEPA","ambito":"Terrestre","superficie_ha":128267.84}}]}`))
+		if r.URL.Path == "/geoserver/ENP/wfs" {
+			_, _ = w.Write([]byte(`{"type":"FeatureCollection","numberMatched":1,"numberReturned":1,"features":[{"type":"Feature","id":"enp_2024.1","geometry":null,"properties":{"id_ref":"555","id_ref_es":"ES0000024","nombre":` + mustJSON(dirtyName) + `,"figura":"Parque Nacional","ambito":"Terrestre","superficie_ha":54251.70,"es_enp":true}}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"type":"FeatureCollection","numberMatched":1,"numberReturned":1,"features":[{"type":"Feature","id":"rn2000_2024.1","geometry":null,"properties":{"id_ref":"ES0000024","id_ref_es":"ES0000024","nombre":` + mustJSON(dirtyName) + `,"figura":"C","desc_figura":"LIC/ZEC + ZEPA","ambito":"Terrestre","superficie_ha":128267.84,"es_rn2000":true}}]}`))
 	})
 	defer closeSrv()
 
@@ -179,4 +183,65 @@ func TestCLICommandsDataHumanSanitizationAndNotFound(t *testing.T) {
 func mustJSON(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
+}
+
+// M11: All four human data views include source attribution, CC BY 4.0 license link, normalized extract notice, and local test override indicator.
+func TestM11HumanViewsIncludeProvenanceLicenseAndLocalOverride(t *testing.T) {
+	app, out, errBuf, closeSrv := newMockApp(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/geoserver/ENP/wfs" {
+			_, _ = w.Write([]byte(`{"type":"FeatureCollection","numberMatched":1,"numberReturned":1,"features":[{"type":"Feature","id":"enp_2024.962","geometry":null,"properties":{"id_ref":"389013","id_ref_es":"ES702001","nombre":"El Teide","figura":"Parque Nacional","ambito":"Terrestre","es_enp":true}}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"type":"FeatureCollection","numberMatched":1,"numberReturned":1,"features":[{"type":"Feature","id":"rn2000_2024.1","geometry":null,"properties":{"id_ref":"ES0000024","nombre":"Doñana","figura":"C","desc_figura":"LIC/ZEC + ZEPA","ambito":"Terrestre","es_rn2000":true}}]}`))
+	})
+	defer closeSrv()
+
+	commands := [][]string{
+		{"layers", "--human"},
+		{"check", "--lat", "37.0", "--lon", "-6.45", "--human"},
+		{"rn2000", "--query", "Doñana", "--human"},
+		{"site", "ES702001", "--dataset", "enp", "--human"},
+	}
+
+	for _, args := range commands {
+		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			out.Reset()
+			errBuf.Reset()
+			if code := app.Run(context.Background(), args); code != ExitOK {
+				t.Fatalf("cmd %v failed: code=%d err=%q", args, code, errBuf.String())
+			}
+			got := out.String()
+			for _, want := range []string{
+				"MITECO",
+				"IEPNB",
+				"https://creativecommons.org/licenses/by/4.0/",
+				"LOCAL TEST",
+			} {
+				if !strings.Contains(got, want) {
+					t.Errorf("cmd %v human output missing %q:\n%s", args, want, got)
+				}
+			}
+		})
+	}
+}
+
+// L02: Human search output with positive numberMatched and empty feature page must not claim count was unverified.
+func TestL02HumanSearchEmptyPageWithPositiveMatchedCount(t *testing.T) {
+	app, out, errBuf, closeSrv := newMockApp(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"type":"FeatureCollection","numberMatched":3,"numberReturned":0,"features":[]}`))
+	})
+	defer closeSrv()
+
+	if code := app.Run(context.Background(), []string{"rn2000", "--query", "Doñana", "--human"}); code != ExitOK {
+		t.Fatalf("rn2000 --human failed: code=%d err=%q", code, errBuf.String())
+	}
+	got := out.String()
+	if strings.Contains(got, "did not report a verified match count") {
+		t.Fatalf("human output contradicted matched: 3:\n%s", got)
+	}
+	if !strings.Contains(got, "matched: 3") {
+		t.Fatalf("expected matched: 3 in output:\n%s", got)
+	}
 }

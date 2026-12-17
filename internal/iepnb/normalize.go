@@ -23,8 +23,9 @@ const (
 	SpainMinLon = -20.0
 	SpainMaxLon = 6.0
 
-	earthMeanRadiusKM        = 6371.0088
-	metersPerDegreeLat       = earthMeanRadiusKM * 1000.0 * math.Pi / 180.0
+	wgs84SemiMajorM          = 6378137.0
+	wgs84Flattening          = 1.0 / 298.257223563
+	wgs84EccSq               = wgs84Flattening * (2.0 - wgs84Flattening)
 	maxJSONDepth             = 64
 	maxJSONTokens            = 1_500_000
 	maxFeaturesPerCollection = 10_000
@@ -49,7 +50,7 @@ const (
 )
 
 var (
-	javaArrayTokenRe  = regexp.MustCompile(`(^|[\s,;:|(])\[(?:[BCDFIJSZ]|L[A-Za-z0-9_.$]+;)@[0-9a-fA-F]{1,16}($|[\s,;:|)])`)
+	javaArrayTokenRe  = regexp.MustCompile(`(^|[^0-9A-Za-z_\[])(\[+(?:[BCDFIJSZ]|L[A-Za-z_$][A-Za-z0-9_.$]*;)@[0-9a-fA-F]{1,16})($|[^0-9A-Za-z_])`)
 	siteCodeRe        = regexp.MustCompile(`^[A-Za-z0-9_-]{2,32}$`)
 	validGeoGeomTypes = map[string]bool{
 		"Point":              true,
@@ -61,6 +62,49 @@ var (
 		"GeometryCollection": true,
 	}
 
+	topLevelReserved = map[string]string{
+		"type":           "type",
+		"features":       "features",
+		"numbermatched":  "numberMatched",
+		"numberreturned": "numberReturned",
+		"totalfeatures":  "totalFeatures",
+		"links":          "links",
+		"bbox":           "bbox",
+		"crs":            "crs",
+		"timestamp":      "timeStamp",
+	}
+	linkReserved = map[string]string{
+		"rel":      "rel",
+		"href":     "href",
+		"type":     "type",
+		"title":    "title",
+		"hreflang": "hreflang",
+	}
+	featureReserved = map[string]string{
+		"type":          "type",
+		"id":            "id",
+		"geometry":      "geometry",
+		"properties":    "properties",
+		"bbox":          "bbox",
+		"geometry_name": "geometry_name",
+	}
+	geometryReserved = map[string]string{
+		"type":        "type",
+		"coordinates": "coordinates",
+		"geometries":  "geometries",
+		"bbox":        "bbox",
+	}
+	knownPropertyNames = func() map[string]string {
+		m := make(map[string]string, 40)
+		for _, p := range rn2000Layer.PropertyNames {
+			m[strings.ToLower(p)] = p
+		}
+		for _, p := range enpLayer.PropertyNames {
+			m[strings.ToLower(p)] = p
+		}
+		return m
+	}()
+
 	// ValidRN2000Types lists canonical and alias inputs accepted for RN2000 designation type filtering.
 	ValidRN2000Types = []string{"A", "B", "C", "zepa", "lic", "zec", "both"}
 	// ValidScopes lists canonical and alias inputs accepted for terrestrial/marine scope filtering.
@@ -70,10 +114,13 @@ var (
 )
 
 var sourceIEPNB = SourceInfo{
-	Name:    "Ministerio para la Transicion Ecologica y el Reto Demografico (MITECO) — Banco de Datos de la Naturaleza (IEPNB)",
-	Service: "GeoServer WFS 2.0.0 (OGC)",
-	URL:     DefaultBaseURL,
-	License: "CC-BY 4.0",
+	Name:           "Ministerio para la Transicion Ecologica y el Reto Demografico (MITECO) — Inventario Espanol del Patrimonio Natural y de la Biodiversidad (IEPNB)",
+	Service:        "GeoServer WFS 2.0.0 (OGC) — normalized non-geometry extract",
+	URL:            DefaultBaseURL,
+	License:        "CC BY 4.0 (unless otherwise indicated by IEPNB reuse notice)",
+	LicenseURL:     "https://creativecommons.org/licenses/by/4.0/",
+	ReuseNoticeURL: "https://iepnb.gob.es/aviso-legal",
+	Note:           "Normalized non-geometry attribute extract from MITECO IEPNB WFS; RN2000/ENP reference datasets are also distributed via MITECO Banco de Datos de la Naturaleza.",
 }
 
 func boolPtr(v bool) *bool { return &v }
@@ -193,15 +240,26 @@ func NormalizeSiteCode(raw string) (string, error) {
 		return "", &ValidationError{Message: "site code contains invalid UTF-8"}
 	}
 	trimmed := strings.TrimSpace(raw)
-	if len(trimmed) < minSiteCodeLen || len(trimmed) > maxSiteCodeLen || !siteCodeRe.MatchString(trimmed) {
-		return "", &ValidationError{Message: fmt.Sprintf("invalid site code %q: must be %d-%d ASCII alphanumeric, '-' or '_' characters (e.g. ES0000024 or ES702001)", trimmed, minSiteCodeLen, maxSiteCodeLen)}
+	if len(trimmed) < minSiteCodeLen || len(trimmed) > maxSiteCodeLen || !siteCodeRe.MatchString(trimmed) || !hasASCIIAlphaNum(trimmed) {
+		return "", &ValidationError{Message: fmt.Sprintf("invalid site code %q: must be %d-%d ASCII alphanumeric, '-' or '_' characters with at least one letter or digit (e.g. ES0000024 or ES702001)", trimmed, minSiteCodeLen, maxSiteCodeLen)}
 	}
 	return strings.ToUpper(trimmed), nil
 }
 
+func hasASCIIAlphaNum(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidateCQLSearchText strictly validates a user-supplied CQL ILIKE text term pre-I/O:
-// rejects empty/whitespace, invalid UTF-8, wildcard characters (%, _, *), SQL/CQL delimiters and comments,
-// control/BiDi characters, and punctuation-only (empty-folding) terms lacking any letter or digit.
+// rejects empty/whitespace, invalid UTF-8, wildcard characters (%, _, *), SQL/CQL operators and comments,
+// control/BiDi/invisible filler characters, and punctuation-only (empty-folding) terms lacking any letter or digit.
+// Parentheses and combining diacritic marks (NFD accents) are allowed because values are escaped inside single-quoted CQL literals.
 func ValidateCQLSearchText(raw, fieldName string) (string, error) {
 	if !utf8.ValidString(raw) {
 		return "", &ValidationError{Message: fmt.Sprintf("%s contains invalid UTF-8", fieldName)}
@@ -220,19 +278,18 @@ func ValidateCQLSearchText(raw, fieldName string) (string, error) {
 		if runeCount > maxCQLTextRunes {
 			return "", &ValidationError{Message: fmt.Sprintf("%s must not exceed %d characters", fieldName, maxCQLTextRunes)}
 		}
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || isBiDiOrLineSep(r) {
-			return "", &ValidationError{Message: fmt.Sprintf("%s contains forbidden control or bidirectional characters", fieldName)}
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || isBiDiOrLineSep(r) || isInvisibleOrFillerRune(r) {
+			return "", &ValidationError{Message: fmt.Sprintf("%s contains forbidden control, bidirectional, or invisible characters", fieldName)}
 		}
 		if unicode.IsLetter(r) || unicode.IsDigit(r) {
 			hasAlphaNum = true
 			continue
 		}
+		if unicode.Is(unicode.Mn, r) {
+			continue
+		}
 		switch r {
 		case ' ', '-', '\'', '`', '.', '/', ',', '·', '+', '&', '(', ')':
-			// Reject parentheses to prevent CQL expression grouping injection.
-			if r == '(' || r == ')' {
-				return "", &ValidationError{Message: fmt.Sprintf("%s contains forbidden CQL character %q", fieldName, r)}
-			}
 			continue
 		default:
 			return "", &ValidationError{Message: fmt.Sprintf("%s contains forbidden character %q (wildcards and CQL operators are not allowed)", fieldName, r)}
@@ -242,6 +299,18 @@ func ValidateCQLSearchText(raw, fieldName string) (string, error) {
 		return "", &ValidationError{Message: fmt.Sprintf("%s must contain at least one letter or digit", fieldName)}
 	}
 	return collapseSpaces(trimmed), nil
+}
+
+func isInvisibleOrFillerRune(r rune) bool {
+	if unicode.Is(unicode.Cf, r) {
+		return true
+	}
+	switch r {
+	case 0x115f, 0x1160, 0x17b4, 0x17b5, 0x180e, 0x200b, 0x200c, 0x200d, 0x2060,
+		0x2800, 0x3164, 0xfeff, 0xffa0:
+		return true
+	}
+	return unicode.IsSpace(r) && r != ' ' && r != '\t' && r != '\r' && r != '\n'
 }
 
 func isBiDiOrLineSep(r rune) bool {
@@ -455,16 +524,40 @@ func ValidateSiteLookupOptions(opts SiteLookupOptions) (SiteLookupOptions, error
 	return SiteLookupOptions{Code: code, Dataset: ds}, nil
 }
 
-// ComputeWGS84BBox computes a spherical WGS84 bounding box [minLon, minLat, maxLon, maxLat] around (lat, lon)
-// with half-width distanceMeters along latitude and longitude, rounding limits outward to 7 decimal degrees
-// (~1.1 cm resolution) so small tolerances never collapse to a point or shrink below the requested width.
+// ComputeWGS84BBox computes a conservative WGS84 ellipsoidal bounding box [minLon, minLat, maxLon, maxLat]
+// around (lat, lon) with half-width at least distanceMeters along both meridian and parallel arcs,
+// rounding limits outward to 7 decimal degrees (~1.1 cm resolution) so tolerances never undershoot on WGS 84.
 func ComputeWGS84BBox(lat, lon, distanceMeters float64) [4]float64 {
-	dLat := distanceMeters / metersPerDegreeLat
-	cosLat := math.Cos(lat * math.Pi / 180.0)
-	if cosLat < 0.01 {
-		cosLat = 0.01
+	rad := math.Pi / 180.0
+	absLatRad := math.Abs(lat) * rad
+
+	// Meridional radius M(phi) increases monotonically with |phi|.
+	// Evaluate M at the lowest |phi| reachable within the upper-bound equator radius M(0)
+	// so both north and south meridional arcs are provably >= distanceMeters on WGS 84.
+	mEq := wgs84SemiMajorM * (1.0 - wgs84EccSq)
+	dLatUpperRad := distanceMeters / mEq
+	lowLatRad := absLatRad - dLatUpperRad
+	if lowLatRad < 0 {
+		lowLatRad = 0
 	}
-	dLon := distanceMeters / (metersPerDegreeLat * cosLat)
+	sinLow := math.Sin(lowLatRad)
+	mMin := wgs84SemiMajorM * (1.0 - wgs84EccSq) / math.Pow(1.0-wgs84EccSq*sinLow*sinLow, 1.5)
+	dLatRad := distanceMeters / mMin
+	dLat := dLatRad / rad
+
+	// Parallel radius N(phi)*cos(phi) decreases with |phi|.
+	// Evaluate at the poleward latitude edge of the box so the east-west width is >= distanceMeters everywhere in the box.
+	highLatRad := absLatRad + dLatRad
+	if highLatRad > math.Pi/2.0 {
+		highLatRad = math.Pi / 2.0
+	}
+	sinHigh := math.Sin(highLatRad)
+	nHigh := wgs84SemiMajorM / math.Sqrt(1.0-wgs84EccSq*sinHigh*sinHigh)
+	cosHigh := math.Cos(highLatRad)
+	if cosHigh < 0.01 {
+		cosHigh = 0.01
+	}
+	dLon := (distanceMeters / (nHigh * cosHigh)) / rad
 
 	minLon := math.Max(-180.0, floorCoord7(lon-dLon))
 	maxLon := math.Min(180.0, ceilCoord7(lon+dLon))
@@ -486,20 +579,16 @@ func ceilCoord7(v float64) float64 {
 	return math.Ceil(v*1e7) / 1e7
 }
 
-// scrubWFSString removes leading/trailing whitespace, literal "null" sentinels, and both whole-value
-// and narrowly bounded embedded Java array-identity artifacts (e.g. "[Ljava.lang.Integer;@599c6460").
+// scrubWFSString removes leading/trailing whitespace, literal "null" sentinels, and actual JVM
+// array-identity descriptors (e.g. "[Ljava.lang.Integer;@599c6460", "[[I@deadbeef") at safe token
+// boundaries while preserving adjacent punctuation and unrelated text like "[Lago]@Centro".
 func scrubWFSString(s string) string {
 	t := strings.TrimSpace(s)
 	if t == "" || strings.EqualFold(t, "null") {
 		return ""
 	}
-	if strings.HasPrefix(t, "[B@") || strings.HasPrefix(t, "[C@") || (strings.HasPrefix(t, "[L") && strings.Contains(t, "@")) {
-		if !strings.ContainsAny(t, " \t\r\n") {
-			return ""
-		}
-	}
 	for {
-		replaced := javaArrayTokenRe.ReplaceAllString(t, "$1$2")
+		replaced := javaArrayTokenRe.ReplaceAllString(t, "$1$3")
 		if replaced == t {
 			break
 		}
@@ -549,8 +638,9 @@ type rawProp struct {
 }
 
 type rawFeature struct {
-	ID         string
-	Properties map[string]rawProp
+	ID            string
+	HasProperties bool
+	Properties    map[string]rawProp
 }
 
 type parsedCollection struct {
@@ -581,11 +671,99 @@ func (tb *tokenBudget) next(dec *json.Decoder) (json.Token, error) {
 	return dec.Token()
 }
 
+func checkReservedCaseVariant(key string, reserved map[string]string) error {
+	if canon, ok := reserved[strings.ToLower(key)]; ok && key != canon {
+		return fmt.Errorf("noncanonical case variant %q of reserved GeoJSON member %q", key, canon)
+	}
+	return nil
+}
+
+func parseHex4Bytes(b []byte) (uint16, bool) {
+	if len(b) < 4 {
+		return 0, false
+	}
+	var v uint16
+	for i := 0; i < 4; i++ {
+		c := b[i]
+		v <<= 4
+		switch {
+		case c >= '0' && c <= '9':
+			v |= uint16(c - '0')
+		case c >= 'a' && c <= 'f':
+			v |= uint16(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			v |= uint16(c-'A') + 10
+		default:
+			return 0, false
+		}
+	}
+	return v, true
+}
+
+// hasUnpairedUTF16Surrogate scans raw JSON bytes and returns true if any JSON string
+// literal (key or value) contains an unpaired UTF-16 surrogate escape (\uD800..\uDFFF).
+func hasUnpairedUTF16Surrogate(raw []byte) bool {
+	inString := false
+	for i := 0; i < len(raw); {
+		c := raw[i]
+		if !inString {
+			if c == '"' {
+				inString = true
+			}
+			i++
+			continue
+		}
+		if c == '"' {
+			inString = false
+			i++
+			continue
+		}
+		if c != '\\' {
+			i++
+			continue
+		}
+		if i+1 >= len(raw) {
+			return false
+		}
+		if raw[i+1] != 'u' {
+			i += 2
+			continue
+		}
+		if i+6 > len(raw) {
+			return true
+		}
+		u1, ok := parseHex4Bytes(raw[i+2 : i+6])
+		if !ok {
+			return true
+		}
+		if u1 >= 0xDC00 && u1 <= 0xDFFF {
+			return true
+		}
+		if u1 >= 0xD800 && u1 <= 0xDBFF {
+			if i+12 > len(raw) || raw[i+6] != '\\' || raw[i+7] != 'u' {
+				return true
+			}
+			u2, ok2 := parseHex4Bytes(raw[i+8 : i+12])
+			if !ok2 || u2 < 0xDC00 || u2 > 0xDFFF {
+				return true
+			}
+			i += 12
+			continue
+		}
+		i += 6
+	}
+	return false
+}
+
 // parseFeatureCollectionStrict parses and validates a GeoJSON FeatureCollection in a single streaming pass:
-// rejects duplicate keys (including escaped equivalents) at every nesting depth, enforces depth/token/feature
-// caps, validates Feature structure (type:"Feature", properties object/null, geometry null/valid GeoJSON object),
-// retains at most maxRetain features in memory, and reconciles declared counts against wire counts before clipping.
+// rejects unpaired UTF-16 surrogates, duplicate keys (including escaped equivalents), and noncanonical case
+// aliases of reserved GeoJSON/WFS members across every scope (including skipped and clipped records), enforces
+// consistent container depth/token/feature caps, validates Feature & Geometry structure per RFC 7946, retains
+// at most maxRetain features in memory, and reconciles declared counts against wire counts before clipping.
 func parseFeatureCollectionStrict(ctx context.Context, raw []byte, label string, maxRetain int) (*parsedCollection, error) {
+	if hasUnpairedUTF16Surrogate(raw) {
+		return nil, &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s contained invalid unpaired UTF-16 surrogate escape", label)}
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	tb := &tokenBudget{ctx: ctx}
@@ -615,6 +793,7 @@ func parseFeatureCollectionStrict(ctx context.Context, raw []byte, label string,
 		features            []rawFeature
 	)
 
+	// Root FeatureCollection object is container depth 1.
 	for dec.More() {
 		keyTok, err := tb.next(dec)
 		if err != nil {
@@ -629,6 +808,9 @@ func parseFeatureCollectionStrict(ctx context.Context, raw []byte, label string,
 		}
 		if _, dup := seenTop[key]; dup {
 			return nil, &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s returned ambiguous duplicate JSON member", label)}
+		}
+		if err := checkReservedCaseVariant(key, topLevelReserved); err != nil {
+			return nil, &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s rejected: %v", label, err)}
 		}
 		seenTop[key] = struct{}{}
 
@@ -668,7 +850,7 @@ func parseFeatureCollectionStrict(ctx context.Context, raw []byte, label string,
 			totalFeaturesPtr = v
 
 		case "links":
-			nextFound, err := readStreamLinks(tb, dec, 1)
+			nextFound, err := readStreamLinks(tb, dec, 2)
 			if err != nil {
 				return nil, mapStreamParseErr(ctx, err, label, "malformed links field")
 			}
@@ -729,6 +911,16 @@ func parseFeatureCollectionStrict(ctx context.Context, raw []byte, label string,
 	if matchedPtr != nil && returnedPtr != nil && *matchedPtr < *returnedPtr {
 		return nil, &UpstreamError{
 			Message: fmt.Sprintf("IEPNB WFS %s returned contradictory counts: numberMatched=%d is less than numberReturned=%d", label, *matchedPtr, *returnedPtr),
+		}
+	}
+	if matchedPtr != nil && totalFeaturesPtr != nil && *matchedPtr != *totalFeaturesPtr {
+		return nil, &UpstreamError{
+			Message: fmt.Sprintf("IEPNB WFS %s returned contradictory counts: totalFeatures=%d disagrees with numberMatched=%d", label, *totalFeaturesPtr, *matchedPtr),
+		}
+	}
+	if totalFeaturesPtr != nil && *totalFeaturesPtr < wireCount {
+		return nil, &UpstreamError{
+			Message: fmt.Sprintf("IEPNB WFS %s returned contradictory counts: totalFeatures=%d is less than wire feature count %d", label, *totalFeaturesPtr, wireCount),
 		}
 	}
 
@@ -795,15 +987,15 @@ func readStreamWFSCount(tb *tokenBudget, dec *json.Decoder, fieldName string) (*
 }
 
 func readStreamLinks(tb *tokenBudget, dec *json.Decoder, depth int) (bool, error) {
-	if depth > maxJSONDepth {
-		return false, errors.New("JSON nesting depth exceeded")
-	}
 	tok, err := tb.next(dec)
 	if err != nil {
 		return false, err
 	}
 	if tok == nil {
 		return false, nil
+	}
+	if depth > maxJSONDepth {
+		return false, errors.New("JSON nesting depth exceeded")
 	}
 	d, ok := tok.(json.Delim)
 	if !ok || d != '[' {
@@ -815,50 +1007,63 @@ func readStreamLinks(tb *tokenBudget, dec *json.Decoder, depth int) (bool, error
 		if err != nil {
 			return false, err
 		}
-		if id, ok := itemTok.(json.Delim); ok && id == '{' {
-			seen := make(map[string]struct{}, 4)
-			for dec.More() {
-				kt, err := tb.next(dec)
-				if err != nil {
-					return false, err
-				}
-				k, ok := kt.(string)
-				if !ok {
-					return false, errors.New("expected string key")
-				}
-				if _, dup := seen[k]; dup {
-					return false, errors.New("duplicate JSON key in links")
-				}
-				seen[k] = struct{}{}
-				if k == "rel" {
-					vt, err := tb.next(dec)
-					if err != nil {
-						return false, err
-					}
-					if rs, ok := vt.(string); ok && strings.EqualFold(strings.TrimSpace(rs), "next") {
-						hasNext = true
-					} else if vd, ok := vt.(json.Delim); ok {
-						if err := skipDelimited(tb, dec, vd, depth+2); err != nil {
-							return false, err
-						}
-					}
-				} else {
-					if err := skipAndValidateStreamValue(tb, dec, depth+2); err != nil {
-						return false, err
-					}
-				}
-			}
-			endT, err := tb.next(dec)
+		id, ok := itemTok.(json.Delim)
+		if !ok || id != '{' {
+			return false, errors.New("links items must be JSON objects")
+		}
+		if depth+1 > maxJSONDepth {
+			return false, errors.New("JSON nesting depth exceeded")
+		}
+		seen := make(map[string]struct{}, 4)
+		for dec.More() {
+			kt, err := tb.next(dec)
 			if err != nil {
 				return false, err
 			}
-			if ed, ok := endT.(json.Delim); !ok || ed != '}' {
-				return false, errors.New("unterminated link object")
+			k, ok := kt.(string)
+			if !ok {
+				return false, errors.New("expected string key")
 			}
-		} else if id, ok := itemTok.(json.Delim); ok {
-			if err := skipDelimited(tb, dec, id, depth+1); err != nil {
+			if _, dup := seen[k]; dup {
+				return false, errors.New("duplicate JSON key in links")
+			}
+			if err := checkReservedCaseVariant(k, linkReserved); err != nil {
 				return false, err
 			}
+			seen[k] = struct{}{}
+			switch k {
+			case "rel":
+				vt, err := tb.next(dec)
+				if err != nil {
+					return false, err
+				}
+				rs, ok := vt.(string)
+				if !ok {
+					return false, errors.New("link rel must be a string")
+				}
+				if strings.EqualFold(strings.TrimSpace(rs), "next") {
+					hasNext = true
+				}
+			case "href", "type", "title", "hreflang":
+				vt, err := tb.next(dec)
+				if err != nil {
+					return false, err
+				}
+				if _, ok := vt.(string); !ok {
+					return false, fmt.Errorf("link %s must be a string", k)
+				}
+			default:
+				if err := skipAndValidateStreamValue(tb, dec, depth+1); err != nil {
+					return false, err
+				}
+			}
+		}
+		endT, err := tb.next(dec)
+		if err != nil {
+			return false, err
+		}
+		if ed, ok := endT.(json.Delim); !ok || ed != '}' {
+			return false, errors.New("unterminated link object")
 		}
 	}
 	endT, err := tb.next(dec)
@@ -919,11 +1124,14 @@ func readStreamFeature(tb *tokenBudget, dec *json.Decoder, label string, idx int
 	if !ok || d != '{' {
 		return rawFeature{}, &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s feature[%d] must be a non-null GeoJSON Feature object", label, idx)}
 	}
+	// Root FeatureCollection = 1, features array = 2, Feature object = 3.
 	seen := make(map[string]struct{}, 6)
 	var (
 		fid           string
 		sawFeatureTyp bool
+		sawGeometry   bool
 		sawProps      bool
+		hasPropsObj   bool
 		props         map[string]rawProp
 	)
 
@@ -938,6 +1146,9 @@ func readStreamFeature(tb *tokenBudget, dec *json.Decoder, label string, idx int
 		}
 		if _, dup := seen[key]; dup {
 			return rawFeature{}, &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s feature[%d] contained duplicate JSON member", label, idx)}
+		}
+		if err := checkReservedCaseVariant(key, featureReserved); err != nil {
+			return rawFeature{}, &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s feature[%d] rejected: %v", label, idx, err)}
 		}
 		seen[key] = struct{}{}
 
@@ -976,16 +1187,18 @@ func readStreamFeature(tb *tokenBudget, dec *json.Decoder, label string, idx int
 			}
 
 		case "geometry":
-			if err := validateStreamGeometry(tb, dec, label, idx, 3); err != nil {
+			sawGeometry = true
+			if err := validateStreamGeometry(tb, dec, label, idx, 4, true); err != nil {
 				return rawFeature{}, err
 			}
 
 		case "properties":
 			sawProps = true
-			p, err := readStreamProperties(tb, dec, label, idx, 3, retain)
+			p, isObj, err := readStreamProperties(tb, dec, label, idx, 4, retain)
 			if err != nil {
 				return rawFeature{}, err
 			}
+			hasPropsObj = isObj
 			props = p
 
 		default:
@@ -1005,32 +1218,181 @@ func readStreamFeature(tb *tokenBudget, dec *json.Decoder, label string, idx int
 	if !sawFeatureTyp {
 		return rawFeature{}, &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s feature[%d] is missing type \"Feature\"", label, idx)}
 	}
+	if !sawGeometry {
+		return rawFeature{}, &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s feature[%d] is missing geometry member", label, idx)}
+	}
 	if !sawProps {
 		return rawFeature{}, &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s feature[%d] is missing properties member", label, idx)}
 	}
 	if retain && props == nil {
 		props = map[string]rawProp{}
 	}
-	return rawFeature{ID: fid, Properties: props}, nil
+	return rawFeature{ID: fid, HasProperties: hasPropsObj, Properties: props}, nil
 }
 
-func validateStreamGeometry(tb *tokenBudget, dec *json.Decoder, label string, idx, depth int) error {
+type geoCoordShape struct {
+	empty      bool
+	depth      int // 0 if empty [], 1=position, 2=line/multipoint, 3=polygon/multiline, 4=multipolygon
+	minLeafLen int
+	minDim2Len int
+}
+
+func readGeoCoordArray(tb *tokenBudget, dec *json.Decoder, depth int) (geoCoordShape, error) {
 	if depth > maxJSONDepth {
-		return errors.New("JSON nesting depth exceeded")
+		return geoCoordShape{}, errors.New("JSON nesting depth exceeded")
 	}
+	tok, err := tb.next(dec)
+	if err != nil {
+		return geoCoordShape{}, err
+	}
+	d, ok := tok.(json.Delim)
+	if !ok || d != '[' {
+		return geoCoordShape{}, errors.New("coordinates must be a JSON array")
+	}
+	return parseGeoCoordContents(tb, dec, depth)
+}
+
+func parseGeoCoordContents(tb *tokenBudget, dec *json.Decoder, depth int) (geoCoordShape, error) {
+	if depth > maxJSONDepth {
+		return geoCoordShape{}, errors.New("JSON nesting depth exceeded")
+	}
+	count := 0
+	sawNumber := false
+	sawSubArray := false
+	childDepth := -1
+	minLeaf := math.MaxInt
+	minDim2 := math.MaxInt
+
+	for dec.More() {
+		tok, err := tb.next(dec)
+		if err != nil {
+			return geoCoordShape{}, err
+		}
+		count++
+		switch v := tok.(type) {
+		case json.Number:
+			if sawSubArray {
+				return geoCoordShape{}, errors.New("mixed coordinates array")
+			}
+			if _, err := ParseExactJSONFloat64([]byte(v)); err != nil {
+				return geoCoordShape{}, errors.New("non-finite coordinate number")
+			}
+			sawNumber = true
+		case json.Delim:
+			if v != '[' || sawNumber {
+				return geoCoordShape{}, errors.New("invalid nested coordinate token")
+			}
+			sawSubArray = true
+			sub, err := parseGeoCoordContents(tb, dec, depth+1)
+			if err != nil {
+				return geoCoordShape{}, err
+			}
+			if sub.empty {
+				// Empty nested array inside coordinates is invalid for positions/rings/lines.
+				return geoCoordShape{}, errors.New("empty nested coordinate array")
+			}
+			if childDepth == -1 {
+				childDepth = sub.depth
+			} else if childDepth != sub.depth {
+				return geoCoordShape{}, errors.New("inconsistent coordinate nesting depth")
+			}
+			if sub.minLeafLen < minLeaf {
+				minLeaf = sub.minLeafLen
+			}
+			if sub.depth == 2 {
+				if sub.minDim2Len < minDim2 {
+					minDim2 = sub.minDim2Len
+				}
+			} else if sub.depth > 2 && sub.minDim2Len < minDim2 {
+				minDim2 = sub.minDim2Len
+			}
+		default:
+			return geoCoordShape{}, errors.New("coordinates must contain only finite numbers or nested arrays")
+		}
+	}
+	endT, err := tb.next(dec)
+	if err != nil {
+		return geoCoordShape{}, err
+	}
+	if ed, ok := endT.(json.Delim); !ok || ed != ']' {
+		return geoCoordShape{}, errors.New("unterminated coordinates array")
+	}
+
+	if count == 0 {
+		return geoCoordShape{empty: true, depth: 0}, nil
+	}
+	if sawNumber {
+		if count < 2 {
+			return geoCoordShape{}, errors.New("GeoJSON position must have at least 2 numbers")
+		}
+		return geoCoordShape{depth: 1, minLeafLen: count, minDim2Len: math.MaxInt}, nil
+	}
+	thisDepth := childDepth + 1
+	if thisDepth > 4 {
+		return geoCoordShape{}, errors.New("GeoJSON coordinates nesting exceeds MultiPolygon depth")
+	}
+	if thisDepth == 2 {
+		minDim2 = count
+	}
+	return geoCoordShape{depth: thisDepth, minLeafLen: minLeaf, minDim2Len: minDim2}, nil
+}
+
+func validateGeoCoordShapeForType(geomType string, shape geoCoordShape) error {
+	switch geomType {
+	case "Point":
+		if shape.empty || shape.depth != 1 || shape.minLeafLen < 2 {
+			return errors.New("Point coordinates must be a position of at least 2 numbers")
+		}
+	case "MultiPoint":
+		if !shape.empty && (shape.depth != 2 || shape.minLeafLen < 2) {
+			return errors.New("MultiPoint coordinates must be an array of positions")
+		}
+	case "LineString":
+		if shape.empty || shape.depth != 2 || shape.minDim2Len < 2 || shape.minLeafLen < 2 {
+			return errors.New("LineString coordinates must be an array of at least 2 positions")
+		}
+	case "MultiLineString":
+		if !shape.empty && (shape.depth != 3 || shape.minDim2Len < 2 || shape.minLeafLen < 2) {
+			return errors.New("MultiLineString coordinates must be an array of LineString coordinate arrays")
+		}
+	case "Polygon":
+		if !shape.empty && (shape.depth != 3 || shape.minDim2Len < 4 || shape.minLeafLen < 2) {
+			return errors.New("Polygon coordinates must be an array of linear rings with at least 4 positions")
+		}
+	case "MultiPolygon":
+		if !shape.empty && (shape.depth != 4 || shape.minDim2Len < 4 || shape.minLeafLen < 2) {
+			return errors.New("MultiPolygon coordinates must be an array of Polygon coordinate arrays")
+		}
+	}
+	return nil
+}
+
+func validateStreamGeometry(tb *tokenBudget, dec *json.Decoder, label string, idx, depth int, allowNull bool) error {
 	tok, err := tb.next(dec)
 	if err != nil {
 		return err
 	}
 	if tok == nil {
-		return nil // null geometry is normal for WFS non-geometry propertyName projections
+		if allowNull {
+			return nil // null geometry is normal for WFS non-geometry propertyName projections
+		}
+		return &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s feature[%d].geometry contained null nested geometry", label, idx)}
+	}
+	if depth > maxJSONDepth {
+		return errors.New("JSON nesting depth exceeded")
 	}
 	d, ok := tok.(json.Delim)
 	if !ok || d != '{' {
 		return &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s feature[%d].geometry must be null or a GeoJSON object", label, idx)}
 	}
 	seen := make(map[string]struct{}, 4)
-	validType := false
+	var (
+		geomType      string
+		validType     bool
+		sawCoords     bool
+		coordShape    geoCoordShape
+		sawGeometries bool
+	)
 	for dec.More() {
 		kt, err := tb.next(dec)
 		if err != nil {
@@ -1043,8 +1405,13 @@ func validateStreamGeometry(tb *tokenBudget, dec *json.Decoder, label string, id
 		if _, dup := seen[k]; dup {
 			return &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s feature[%d].geometry contained duplicate JSON member", label, idx)}
 		}
+		if err := checkReservedCaseVariant(k, geometryReserved); err != nil {
+			return &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s feature[%d].geometry rejected: %v", label, idx, err)}
+		}
 		seen[k] = struct{}{}
-		if k == "type" {
+
+		switch k {
+		case "type":
 			vt, err := tb.next(dec)
 			if err != nil {
 				return err
@@ -1053,9 +1420,45 @@ func validateStreamGeometry(tb *tokenBudget, dec *json.Decoder, label string, id
 			if !ok || !validGeoGeomTypes[ts] {
 				return &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s feature[%d].geometry has invalid GeoJSON type", label, idx)}
 			}
+			geomType = ts
 			validType = true
-		} else {
-			if err := skipAndValidateStreamValue(tb, dec, depth+1); err != nil {
+
+		case "coordinates":
+			sawCoords = true
+			cs, err := readGeoCoordArray(tb, dec, depth+1)
+			if err != nil {
+				return &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s feature[%d].geometry has invalid coordinates: %v", label, idx, err)}
+			}
+			coordShape = cs
+
+		case "geometries":
+			sawGeometries = true
+			gtok, err := tb.next(dec)
+			if err != nil {
+				return err
+			}
+			gd, ok := gtok.(json.Delim)
+			if !ok || gd != '[' {
+				return &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s feature[%d].geometry.geometries must be an array", label, idx)}
+			}
+			if depth+1 > maxJSONDepth {
+				return errors.New("JSON nesting depth exceeded")
+			}
+			for dec.More() {
+				if err := validateStreamGeometry(tb, dec, label, idx, depth+2, false); err != nil {
+					return err
+				}
+			}
+			gend, err := tb.next(dec)
+			if err != nil {
+				return err
+			}
+			if ged, ok := gend.(json.Delim); !ok || ged != ']' {
+				return errors.New("unterminated geometries array")
+			}
+
+		default:
+			if err := skipAndValidateStreamValue(tb, dec, depth); err != nil {
 				return err
 			}
 		}
@@ -1070,23 +1473,35 @@ func validateStreamGeometry(tb *tokenBudget, dec *json.Decoder, label string, id
 	if !validType {
 		return &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s feature[%d].geometry is missing a valid GeoJSON type", label, idx)}
 	}
+	if geomType == "GeometryCollection" {
+		if !sawGeometries || sawCoords {
+			return &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s feature[%d].geometry GeometryCollection requires geometries array without coordinates", label, idx)}
+		}
+		return nil
+	}
+	if !sawCoords || sawGeometries {
+		return &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s feature[%d].geometry %s requires coordinates without geometries", label, idx, geomType)}
+	}
+	if err := validateGeoCoordShapeForType(geomType, coordShape); err != nil {
+		return &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s feature[%d].geometry %s invalid: %v", label, idx, geomType, err)}
+	}
 	return nil
 }
 
-func readStreamProperties(tb *tokenBudget, dec *json.Decoder, label string, idx, depth int, retain bool) (map[string]rawProp, error) {
-	if depth > maxJSONDepth {
-		return nil, errors.New("JSON nesting depth exceeded")
-	}
+func readStreamProperties(tb *tokenBudget, dec *json.Decoder, label string, idx, depth int, retain bool) (map[string]rawProp, bool, error) {
 	tok, err := tb.next(dec)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if tok == nil {
-		return nil, nil
+		return nil, false, nil
+	}
+	if depth > maxJSONDepth {
+		return nil, false, errors.New("JSON nesting depth exceeded")
 	}
 	d, ok := tok.(json.Delim)
 	if !ok || d != '{' {
-		return nil, &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s feature[%d].properties must be an object or null", label, idx)}
+		return nil, false, &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s feature[%d].properties must be an object or null", label, idx)}
 	}
 	seen := make(map[string]struct{}, 16)
 	var props map[string]rawProp
@@ -1096,20 +1511,23 @@ func readStreamProperties(tb *tokenBudget, dec *json.Decoder, label string, idx,
 	for dec.More() {
 		kt, err := tb.next(dec)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		k, ok := kt.(string)
 		if !ok {
-			return nil, errors.New("expected string key in properties")
+			return nil, false, errors.New("expected string key in properties")
 		}
 		if _, dup := seen[k]; dup {
-			return nil, &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s feature[%d].properties contained duplicate JSON member", label, idx)}
+			return nil, false, &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s feature[%d].properties contained duplicate JSON member", label, idx)}
+		}
+		if err := checkReservedCaseVariant(k, knownPropertyNames); err != nil {
+			return nil, false, &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s feature[%d].properties rejected: %v", label, idx, err)}
 		}
 		seen[k] = struct{}{}
 
 		vt, err := tb.next(dec)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		switch val := vt.(type) {
 		case nil:
@@ -1130,7 +1548,7 @@ func readStreamProperties(tb *tokenBudget, dec *json.Decoder, label string, idx,
 			}
 		case json.Delim:
 			if err := skipDelimited(tb, dec, val, depth+1); err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			if retain {
 				props[k] = rawProp{kind: propOther}
@@ -1143,24 +1561,23 @@ func readStreamProperties(tb *tokenBudget, dec *json.Decoder, label string, idx,
 	}
 	endT, err := tb.next(dec)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if ed, ok := endT.(json.Delim); !ok || ed != '}' {
-		return nil, errors.New("unterminated properties object")
+		return nil, false, errors.New("unterminated properties object")
 	}
-	return props, nil
+	return props, true, nil
 }
 
-func skipAndValidateStreamValue(tb *tokenBudget, dec *json.Decoder, depth int) error {
-	if depth > maxJSONDepth {
-		return errors.New("JSON nesting depth exceeded")
-	}
+// skipAndValidateStreamValue skips one JSON value that is a direct child of a container at containerDepth.
+// Scalars do not increase nesting depth; opening a child container ({ or [) enters containerDepth+1.
+func skipAndValidateStreamValue(tb *tokenBudget, dec *json.Decoder, containerDepth int) error {
 	tok, err := tb.next(dec)
 	if err != nil {
 		return err
 	}
 	if d, ok := tok.(json.Delim); ok {
-		return skipDelimited(tb, dec, d, depth)
+		return skipDelimited(tb, dec, d, containerDepth+1)
 	}
 	return nil
 }
@@ -1185,7 +1602,7 @@ func skipDelimited(tb *tokenBudget, dec *json.Decoder, open json.Delim, depth in
 				return errors.New("duplicate JSON member")
 			}
 			seen[k] = struct{}{}
-			if err := skipAndValidateStreamValue(tb, dec, depth+1); err != nil {
+			if err := skipAndValidateStreamValue(tb, dec, depth); err != nil {
 				return err
 			}
 		}
@@ -1199,7 +1616,7 @@ func skipDelimited(tb *tokenBudget, dec *json.Decoder, open json.Delim, depth in
 		return nil
 	case '[':
 		for dec.More() {
-			if err := skipAndValidateStreamValue(tb, dec, depth+1); err != nil {
+			if err := skipAndValidateStreamValue(tb, dec, depth); err != nil {
 				return err
 			}
 		}
@@ -1334,9 +1751,46 @@ func getPropFlagBool(props map[string]rawProp, key string) (*bool, bool) {
 	}
 }
 
+// getPropBoolOrFlag parses an optional boolean or 0/1 integer flag strictly into *bool.
+func getPropBoolOrFlag(props map[string]rawProp, key string) (*bool, bool) {
+	p, ok := props[key]
+	if !ok || p.kind == propNull {
+		return nil, false
+	}
+	if p.kind == propBool {
+		v := p.bval
+		return &v, false
+	}
+	return getPropFlagBool(props, key)
+}
+
+func checkIntRange(v *int, bad bool, minVal, maxVal int) (*int, bool) {
+	if bad || v == nil {
+		return v, bad
+	}
+	if *v < minVal || *v > maxVal {
+		return nil, true
+	}
+	return v, false
+}
+
+func checkNonNegativeFloat(v *float64, bad bool) (*float64, bool) {
+	if bad || v == nil {
+		return v, bad
+	}
+	if *v < 0 {
+		return nil, true
+	}
+	return v, false
+}
+
 func normalizeSiteFeatures(layer LayerInfo, raw []rawFeature) ([]SiteRecord, []string) {
 	out := make([]SiteRecord, 0, len(raw))
 	badOptional := 0
+	decommissionedCount := 0
+	nonOfficialCount := 0
+	membershipContradictionCount := 0
+
 	for _, rf := range raw {
 		p := rf.Properties
 		recordID, b1 := getPropInt(p, "id")
@@ -1345,16 +1799,40 @@ func normalizeSiteFeatures(layer LayerInfo, raw []rawFeature) ([]SiteRecord, []s
 		iucnID, b4 := getPropInt(p, "id_iucn")
 		designatedYear, b5 := getPropInt(p, "anio_alta")
 		decommissioned, b6 := getPropFlagBool(p, "dado_de_baja")
-		areaHA, b7 := getPropFloat(p, "superficie_ha")
+		areaHA, b7 := checkNonNegativeFloat(getPropFloat(p, "superficie_ha"))
 		sourceEPSG, b8 := getPropInt(p, "epsg_origen")
 		isRN2000, b9 := getPropBool(p, "es_rn2000")
 		isENP, b10 := getPropBool(p, "es_enp")
-		if b1 || b2 || b3 || b4 || b5 || b6 || b7 || b8 || b9 || b10 {
+		isOfficial, b11 := getPropBoolOrFlag(p, "es_oficial")
+
+		// Apply narrow domain checks to optional numeric fields (warn and omit rather than inventing zero).
+		recordID, b1 = checkIntRange(recordID, b1, 0, math.MaxInt)
+		groupID, b2 = checkIntRange(groupID, b2, 0, math.MaxInt)
+		subgroupID, b3 = checkIntRange(subgroupID, b3, 0, math.MaxInt)
+		iucnID, b4 = checkIntRange(iucnID, b4, 0, math.MaxInt)
+		designatedYear, b5 = checkIntRange(designatedYear, b5, 1800, 2100)
+		sourceEPSG, b8 = checkIntRange(sourceEPSG, b8, 1, 999999)
+
+		if b1 || b2 || b3 || b4 || b5 || b6 || b7 || b8 || b9 || b10 || b11 {
 			badOptional++
 		}
 
 		idRef := getPropString(p, "id_ref")
 		idRefES := getPropString(p, "id_ref_es")
+		decommYear := getPropString(p, "anio_baja")
+
+		if (decommissioned != nil && *decommissioned) || decommYear != "" {
+			decommissionedCount++
+		}
+		if isOfficial != nil && !*isOfficial {
+			nonOfficialCount++
+		}
+		if layer.Dataset == "rn2000" && isRN2000 != nil && !*isRN2000 {
+			membershipContradictionCount++
+		}
+		if layer.Dataset == "enp" && isENP != nil && !*isENP {
+			membershipContradictionCount++
+		}
 
 		var siteCode, designationCode, designation string
 		if layer.Dataset == "rn2000" {
@@ -1401,7 +1879,7 @@ func normalizeSiteFeatures(layer LayerInfo, raw []rawFeature) ([]SiteRecord, []s
 			SourceReference:    getPropString(p, "direcc_fuente_info"),
 			CCAAIDs:            getPropString(p, "ids_ccaa_filtro"),
 			DesignatedYear:     designatedYear,
-			DecommissionedYear: getPropString(p, "anio_baja"),
+			DecommissionedYear: decommYear,
 			Decommissioned:     decommissioned,
 			AreaHA:             areaHA,
 			Description:        getPropString(p, "descripcion"),
@@ -1412,9 +1890,88 @@ func normalizeSiteFeatures(layer LayerInfo, raw []rawFeature) ([]SiteRecord, []s
 	}
 	var warnings []string
 	if badOptional > 0 {
-		warnings = append(warnings, fmt.Sprintf("%s: %d feature(s) had unparseable optional numeric/boolean attributes (omitted rather than coerced to 0/false)", layer.Key, badOptional))
+		warnings = append(warnings, fmt.Sprintf("%s: %d feature(s) had unparseable or out-of-range optional numeric/boolean attributes (omitted rather than coerced to 0/false)", layer.Key, badOptional))
+	}
+	if decommissionedCount > 0 {
+		warnings = append(warnings, fmt.Sprintf("%s: %d feature(s) marked decommissioned/inactive (dado_de_baja or anio_baja set)", layer.Key, decommissionedCount))
+	}
+	if nonOfficialCount > 0 {
+		warnings = append(warnings, fmt.Sprintf("%s: %d feature(s) marked non-official (es_oficial=false)", layer.Key, nonOfficialCount))
+	}
+	if membershipContradictionCount > 0 {
+		flagName := "es_rn2000"
+		if layer.Dataset == "enp" {
+			flagName = "es_enp"
+		}
+		warnings = append(warnings, fmt.Sprintf("%s: %d feature(s) reported contradictory layer membership (%s=false)", layer.Key, membershipContradictionCount, flagName))
 	}
 	return out, warnings
+}
+
+// validateLayerSites verifies checkable layer identity and rejects duplicate feature identities within a single layer response.
+func validateLayerSites(layer LayerInfo, sites []SiteRecord) error {
+	seenFIDs := make(map[string]struct{}, len(sites))
+	for i, s := range sites {
+		if s.FeatureID != "" {
+			if _, dup := seenFIDs[s.FeatureID]; dup {
+				return &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s returned duplicate feature ID %q in one response", layer.Key, s.FeatureID)}
+			}
+			seenFIDs[s.FeatureID] = struct{}{}
+
+			lowerFID := strings.ToLower(s.FeatureID)
+			if layer.Dataset == "rn2000" && (strings.HasPrefix(lowerFID, "enp_") || strings.HasPrefix(lowerFID, "enp.")) {
+				return &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s feature[%d] (%q) belongs to foreign ENP layer", layer.Key, i, s.FeatureID)}
+			}
+			if layer.Dataset == "enp" && (strings.HasPrefix(lowerFID, "rn2000_") || strings.HasPrefix(lowerFID, "rn2000.") || strings.HasPrefix(lowerFID, "rn.")) {
+				return &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s feature[%d] (%q) belongs to foreign RN2000 layer", layer.Key, i, s.FeatureID)}
+			}
+		}
+		if layer.Dataset == "rn2000" && s.IsENP != nil && *s.IsENP && (s.IsRN2000 == nil || !*s.IsRN2000) {
+			return &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s feature[%d] reported foreign ENP membership without RN2000 membership", layer.Key, i)}
+		}
+		if layer.Dataset == "enp" && s.IsRN2000 != nil && *s.IsRN2000 && (s.IsENP == nil || !*s.IsENP) {
+			return &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s feature[%d] reported foreign RN2000 membership without ENP membership", layer.Key, i)}
+		}
+	}
+	return nil
+}
+
+// foldLatinBasic lowercases and strips basic Latin/Spanish diacritics and NFD combining marks
+// for conservative filter-fidelity verification without attempting full Unicode collation.
+func foldLatinBasic(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range strings.ToLower(s) {
+		if unicode.Is(unicode.Mn, r) {
+			continue
+		}
+		switch r {
+		case 'á', 'à', 'ä', 'â', 'ã', 'å':
+			b.WriteByte('a')
+		case 'é', 'è', 'ë', 'ê':
+			b.WriteByte('e')
+		case 'í', 'ì', 'ï', 'î':
+			b.WriteByte('i')
+		case 'ó', 'ò', 'ö', 'ô', 'õ':
+			b.WriteByte('o')
+		case 'ú', 'ù', 'ü', 'û':
+			b.WriteByte('u')
+		case 'ñ':
+			b.WriteByte('n')
+		case 'ç':
+			b.WriteByte('c')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func containsFolded(haystack, needle string) bool {
+	if needle == "" {
+		return true
+	}
+	return strings.Contains(foldLatinBasic(haystack), foldLatinBasic(needle))
 }
 
 func isAllASCIIUnsignedDigits(s string) bool {

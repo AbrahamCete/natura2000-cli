@@ -52,7 +52,7 @@ func runMain(ctx context.Context, args []string, lookupEnv func(string) (string,
 	if envURL, present := lookupEnv("NATURA2000_BASE_URL"); present {
 		validated, err := iepnb.ValidateLoopbackBaseURL(envURL)
 		if err != nil {
-			return cli.WriteError(stderr, cli.EffectiveHumanFlag(args), err)
+			return cli.WriteErrorContext(ctx, stderr, cli.EffectiveHumanFlag(args), err)
 		}
 		opts = append(opts, iepnb.WithBaseURL(validated))
 	}

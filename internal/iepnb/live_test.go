@@ -60,6 +60,47 @@ func TestLiveSiteElTeideENP(t *testing.T) {
 	if !strings.Contains(m.Name, "Teide") || !strings.Contains(m.Designation, "Parque Nacional") {
 		t.Fatalf("unexpected El Teide ENP record: %+v", m)
 	}
+
+	// Numeric id_ref alias for El Teide must continue to work.
+	resAlias, err := c.GetSite(ctx, SiteLookupOptions{Code: "389013", Dataset: "enp"})
+	if err != nil {
+		t.Fatalf("GetSite(389013, enp): %v", err)
+	}
+	if resAlias.Count != 1 || resAlias.Matches[0].IDRefES != "ES702001" {
+		t.Fatalf("unexpected El Teide numeric alias record: %+v", resAlias)
+	}
+}
+
+func TestLiveSitePaddedENPCodes(t *testing.T) {
+	requireLive(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	c := NewClient()
+	for _, tc := range []struct {
+		code     string
+		wantName string
+	}{
+		{code: "ES422001", wantName: "Daimiel"},
+		{code: "ES802001", wantName: "Guadarrama"},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			res, err := c.GetSite(ctx, SiteLookupOptions{Code: tc.code, Dataset: "enp"})
+			if err != nil {
+				t.Fatalf("GetSite(%s, enp): %v", tc.code, err)
+			}
+			if res.Count != 1 || !strings.Contains(res.Matches[0].Name, tc.wantName) {
+				t.Fatalf("unexpected match for %s: %+v", tc.code, res)
+			}
+			resAll, err := c.GetSite(ctx, SiteLookupOptions{Code: tc.code})
+			if err != nil {
+				t.Fatalf("GetSite(%s, all): %v", tc.code, err)
+			}
+			if resAll.Count < 1 {
+				t.Fatalf("expected match across all datasets for %s, got %+v", tc.code, resAll)
+			}
+		})
+	}
 }
 
 func TestLiveSiteNotFound(t *testing.T) {
@@ -122,5 +163,13 @@ func TestLiveSearchRN2000AndENP(t *testing.T) {
 	}
 	if enp.Shown < 1 || enp.NumberMatched == nil || *enp.NumberMatched < 15 {
 		t.Fatalf("expected >=15 Spanish National Parks in ENP, got shown=%d matched=%v", enp.Shown, enp.NumberMatched)
+	}
+
+	pein, err := c.SearchENP(ctx, SearchENPOptions{Designation: "Plan Especial de Protección (PEIN)", Limit: 5})
+	if err != nil {
+		t.Fatalf("SearchENP(PEIN with parens): %v", err)
+	}
+	if pein.Shown < 1 {
+		t.Fatalf("expected >=1 PEIN match with parentheses, got shown=%d", pein.Shown)
 	}
 }

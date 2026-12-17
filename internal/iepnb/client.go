@@ -2,7 +2,11 @@ package iepnb
 
 import (
 	"bytes"
+	"compress/flate"
+	"compress/gzip"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -37,10 +41,13 @@ const (
 )
 
 var (
-	redactURLRe    = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>]+`)
-	redactCredRe   = regexp.MustCompile(`[^\s:@/"'<>]+:[^\s@/"'<>]+@[^\s/"'<>]+`)
-	redactSecretRe = regexp.MustCompile(`(?i)\b(token|api[_-]?key|key|secret|password|passwd|auth|bearer|signature|bbox|session|cookie)=[^\s&;,"'<>]+`)
-	redactQueryRe  = regexp.MustCompile(`\?[^\s"'<>]*=[^\s"'<>]*`)
+	redactURLRe          = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://(?:[^\s"<>']|'[^']*')+`)
+	redactSchemeRelURLRe = regexp.MustCompile(`(^|[\s(\["'])(//[a-zA-Z0-9.-]+(?::\d+)?(?:/(?:[^\s"<>']|'[^']*')*|\?(?:[^\s"<>']|'[^']*')*)?)`)
+	redactCredRe         = regexp.MustCompile(`[^\s:@/"'<>]+:[^\s@/"'<>]+@[^\s/"'<>]+`)
+	redactFilterRe       = regexp.MustCompile(`(?i)\b(cql_filter|filter)\s*=\s*(?:'[^']*'|"[^"]*"|[^\s&;<>]+)`)
+	redactBBoxRe         = regexp.MustCompile(`(?i)\bbbox\s*=\s*[^\s&;"'<>]+`)
+	redactSecretRe       = regexp.MustCompile(`(?i)\b(token|api[_-]?key|key|secret|password|passwd|auth|bearer|signature|session|cookie)\s*=\s*(?:'[^']*'|"[^"]*"|[^\s&;,"'<>]+)`)
+	redactQueryRe        = regexp.MustCompile(`\?(?:[^\s"<>']|'[^']*')*=(?:[^\s"<>']|'[^']*')*`)
 )
 
 type nonRetryableError struct {
@@ -331,7 +338,7 @@ func makeRedirectChecker(baseRaw string, loopbackOnly bool) func(req *http.Reque
 		if req.URL.Fragment != "" {
 			return &nonRetryableError{err: &UpstreamError{Message: "upstream redirect contained a fragment (blocked)"}}
 		}
-		if !isSameCanonicalPath(origReq.URL.Path, req.URL.Path) {
+		if !isSameCanonicalPath(origReq.URL, req.URL) {
 			return &nonRetryableError{err: &UpstreamError{Message: "upstream redirect altered the WFS endpoint path (blocked)"}}
 		}
 		if !sameWFSQuerySet(origReq.URL.RawQuery, req.URL.RawQuery) {
@@ -360,11 +367,25 @@ func makeRedirectChecker(baseRaw string, loopbackOnly bool) func(req *http.Reque
 	}
 }
 
-func isSameCanonicalPath(origPath, targetPath string) bool {
-	if strings.Contains(targetPath, "..") || strings.Contains(targetPath, "//") {
+func isSameCanonicalPath(origURL, targetURL *url.URL) bool {
+	if origURL == nil || targetURL == nil {
 		return false
 	}
-	return strings.TrimRight(origPath, "/") == strings.TrimRight(targetPath, "/")
+	rawLower := strings.ToLower(targetURL.RawPath)
+	if strings.Contains(rawLower, "%2f") || strings.Contains(rawLower, "%5c") || strings.Contains(rawLower, "%2e") {
+		return false
+	}
+	origEsc := origURL.EscapedPath()
+	targetEsc := targetURL.EscapedPath()
+	targetEscLower := strings.ToLower(targetEsc)
+	if strings.Contains(targetEsc, "..") || strings.Contains(targetEsc, "//") ||
+		strings.Contains(targetEscLower, "%2f") || strings.Contains(targetEscLower, "%5c") || strings.Contains(targetEscLower, "%2e") {
+		return false
+	}
+	if strings.HasSuffix(targetEsc, "//") {
+		return false
+	}
+	return strings.TrimSuffix(origEsc, "/") == strings.TrimSuffix(targetEsc, "/")
 }
 
 func sameWFSQuerySet(origRaw, targetRaw string) bool {
@@ -401,7 +422,7 @@ func (c *Client) sourceInfo() SourceInfo {
 	s := sourceIEPNB
 	if c.loopbackOverride || c.baseURL != DefaultBaseURL {
 		s.LocalTestOverride = true
-		s.Service = "GeoServer WFS 2.0.0 (OGC) [local test override]"
+		s.Service = "GeoServer WFS 2.0.0 (OGC) — normalized non-geometry extract [local test override]"
 	}
 	return s
 }
@@ -502,7 +523,11 @@ func (c *Client) CheckPoint(ctx context.Context, opts CheckPointOptions) (*Check
 		if o.check.Truncated {
 			anyIncomplete = true
 			truncatedLayers = append(truncatedLayers, o.check.Key)
-			warnings = append(warnings, fmt.Sprintf("layer %s returned truncated results (%d shown; increase --limit to inspect more)", o.check.Key, o.check.Shown))
+			if opts.Limit >= MaxCheckLimit {
+				warnings = append(warnings, fmt.Sprintf("layer %s returned truncated results (%d shown at maximum limit %d; reduce --tolerance-m or narrow the query)", o.check.Key, o.check.Shown, MaxCheckLimit))
+			} else {
+				warnings = append(warnings, fmt.Sprintf("layer %s returned truncated results (%d shown; increase --limit to inspect more)", o.check.Key, o.check.Shown))
+			}
 		}
 		if o.check.NumberMatched == nil {
 			anyIncomplete = true
@@ -525,19 +550,19 @@ func (c *Client) CheckPoint(ctx context.Context, opts CheckPointOptions) (*Check
 	}
 
 	return &CheckPointResult{
-		QueryLat:               opts.Lat,
-		QueryLon:               opts.Lon,
-		ToleranceM:             opts.ToleranceM,
-		QueryBBoxCRS84:         bbox,
-		RetrievedAt:            c.nowFunc().UTC().Format(time.RFC3339),
-		HasProtectedMatches:    hasProtected,
-		InProtectedBBoxMatches: len(matchedLayers),
-		MatchedLayers:          matchedLayers,
-		TruncatedLayers:        truncatedLayers,
-		Layers:                 checks,
-		Warnings:               dedupeStrings(warnings),
-		Disclaimer:             protectedDisclaimerText,
-		Source:                 c.sourceInfo(),
+		QueryLat:            opts.Lat,
+		QueryLon:            opts.Lon,
+		ToleranceM:          opts.ToleranceM,
+		QueryBBoxCRS84:      bbox,
+		RetrievedAt:         c.nowFunc().UTC().Format(time.RFC3339),
+		HasProtectedMatches: hasProtected,
+		MatchedLayerCount:   len(matchedLayers),
+		MatchedLayers:       matchedLayers,
+		TruncatedLayers:     truncatedLayers,
+		Layers:              checks,
+		Warnings:            dedupeStrings(warnings),
+		Disclaimer:          protectedDisclaimerText,
+		Source:              c.sourceInfo(),
 	}, nil
 }
 
@@ -561,6 +586,9 @@ func (c *Client) fetchPointLayer(ctx context.Context, layer LayerInfo, bboxParam
 		return LayerCheck{}, false, nil, err
 	}
 	sites, warnings := normalizeSiteFeatures(layer, col.Features)
+	if err := validateLayerSites(layer, sites); err != nil {
+		return LayerCheck{}, false, nil, err
+	}
 	warnings = append(warnings, countMetadataWarnings(layer.Key, col)...)
 
 	truncatedByCap := col.WireCount > len(sites)
@@ -659,11 +687,21 @@ func (c *Client) executeSearch(ctx context.Context, layer LayerInfo, clauses []s
 		return nil, err
 	}
 	sites, warnings := normalizeSiteFeatures(layer, col.Features)
+	if err := validateLayerSites(layer, sites); err != nil {
+		return nil, err
+	}
+	if err := validateSearchFilterMatches(layer, filters, sites); err != nil {
+		return nil, err
+	}
 	warnings = append(warnings, countMetadataWarnings(layer.Key, col)...)
 
 	truncated := col.WireCount > len(sites) || col.HasNextLink || (col.NumberMatched != nil && *col.NumberMatched > len(sites)) || (col.NumberMatched == nil && limit > 0 && col.WireCount >= limit)
 	if truncated {
-		warnings = append(warnings, fmt.Sprintf("%s returned truncated results (%d shown; increase --limit to inspect more)", layer.Key, len(sites)))
+		if limit >= MaxSearchLimit {
+			warnings = append(warnings, fmt.Sprintf("%s returned truncated results (%d shown at maximum limit %d; narrow filters to inspect more)", layer.Key, len(sites), MaxSearchLimit))
+		} else {
+			warnings = append(warnings, fmt.Sprintf("%s returned truncated results (%d shown; increase --limit to inspect more)", layer.Key, len(sites)))
+		}
 	}
 	if col.NumberMatched == nil {
 		warnings = append(warnings, fmt.Sprintf("%s did not report numberMatched from GeoServer; match completeness cannot be guaranteed", layer.Key))
@@ -709,6 +747,7 @@ func (c *Client) GetSite(ctx context.Context, opts SiteLookupOptions) (*SiteLook
 		layer         LayerInfo
 		sites         []SiteRecord
 		numberMatched *int
+		hasNextLink   bool
 		truncated     bool
 		warnings      []string
 		err           error
@@ -733,9 +772,9 @@ func (c *Client) GetSite(ctx context.Context, opts SiteLookupOptions) (*SiteLook
 			q.Set("propertyName", strings.Join(layer.PropertyNames, ","))
 			q.Set("count", strconv.Itoa(siteLookupLimit))
 			if layer.Dataset == "rn2000" {
-				q.Set("cql_filter", fmt.Sprintf("id_ref='%s' OR id_ref_es='%s'", escaped, escaped))
+				q.Set("cql_filter", fmt.Sprintf("strTrim(id_ref)='%s' OR strTrim(id_ref_es)='%s'", escaped, escaped))
 			} else {
-				q.Set("cql_filter", fmt.Sprintf("id_ref_es='%s' OR id_ref='%s'", escaped, escaped))
+				q.Set("cql_filter", fmt.Sprintf("strTrim(id_ref_es)='%s' OR strTrim(id_ref)='%s'", escaped, escaped))
 			}
 
 			body, err := c.getWFSJSONObject(fanCtx, c.buildWFSURL(layer, q), layer.Key+"_site")
@@ -753,12 +792,21 @@ func (c *Client) GetSite(ctx context.Context, opts SiteLookupOptions) (*SiteLook
 				return
 			}
 			sites, warns := normalizeSiteFeatures(layer, col.Features)
+			if err := validateLayerSites(layer, sites); err != nil {
+				outcomes[idx] = lookupOutcome{layer: layer, err: err}
+				return
+			}
+			if err := validateSiteCodeMatches(layer, norm.Code, col.Features, sites); err != nil {
+				outcomes[idx] = lookupOutcome{layer: layer, err: err}
+				return
+			}
 			warns = append(warns, countMetadataWarnings(layer.Key, col)...)
 			trunc := col.WireCount > len(sites) || col.HasNextLink || (col.NumberMatched != nil && *col.NumberMatched > len(sites)) || (col.NumberMatched == nil && col.WireCount >= siteLookupLimit)
 			outcomes[idx] = lookupOutcome{
 				layer:         layer,
 				sites:         sites,
 				numberMatched: col.NumberMatched,
+				hasNextLink:   col.HasNextLink,
 				truncated:     trunc,
 				warnings:      warns,
 			}
@@ -785,6 +833,8 @@ func (c *Client) GetSite(ctx context.Context, opts SiteLookupOptions) (*SiteLook
 	var warnings []string
 	var truncatedLayers []string
 	anyUnknownCount := false
+	anyPositiveMatched := false
+	anyNextLink := false
 
 	for _, o := range outcomes {
 		if o.err != nil {
@@ -796,15 +846,29 @@ func (c *Client) GetSite(ctx context.Context, opts SiteLookupOptions) (*SiteLook
 			truncatedLayers = append(truncatedLayers, o.layer.Key)
 			warnings = append(warnings, fmt.Sprintf("%s returned truncated site lookup results (%d shown)", o.layer.Key, len(o.sites)))
 		}
+		if o.hasNextLink {
+			anyNextLink = true
+		}
 		if o.numberMatched == nil {
 			anyUnknownCount = true
 			warnings = append(warnings, fmt.Sprintf("%s did not report numberMatched from GeoServer", o.layer.Key))
+		} else if *o.numberMatched > 0 {
+			anyPositiveMatched = true
 		}
 	}
 
 	if len(matches) == 0 {
-		if anyUnknownCount || len(truncatedLayers) > 0 {
+		if anyPositiveMatched {
+			return nil, &UpstreamError{Message: fmt.Sprintf("unable to certify absence of site %q because GeoServer reported positive numberMatched with an empty feature page", norm.Code)}
+		}
+		if anyNextLink {
+			return nil, &UpstreamError{Message: fmt.Sprintf("unable to certify absence of site %q because GeoServer returned a next pagination link on an empty page", norm.Code)}
+		}
+		if anyUnknownCount {
 			return nil, &UpstreamError{Message: fmt.Sprintf("unable to certify absence of site %q because GeoServer omitted numberMatched", norm.Code)}
+		}
+		if len(truncatedLayers) > 0 {
+			return nil, &UpstreamError{Message: fmt.Sprintf("unable to certify absence of site %q because GeoServer returned a truncated empty response", norm.Code)}
 		}
 		return nil, &NotFoundError{Message: fmt.Sprintf("site %q not found in %s", norm.Code, norm.Dataset)}
 	}
@@ -820,6 +884,44 @@ func (c *Client) GetSite(ctx context.Context, opts SiteLookupOptions) (*SiteLook
 		Warnings:        dedupeStrings(warnings),
 		Source:          c.sourceInfo(),
 	}, nil
+}
+
+func validateSiteCodeMatches(layer LayerInfo, code string, rawFeats []rawFeature, sites []SiteRecord) error {
+	for i, s := range sites {
+		if i < len(rawFeats) && !rawFeats[i].HasProperties {
+			return &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s site lookup feature[%d] had null properties and cannot verify code %q", layer.Key, i, code)}
+		}
+		if !strings.EqualFold(s.IDRef, code) && !strings.EqualFold(s.IDRefES, code) {
+			return &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s site lookup returned mismatched site (id_ref=%q, id_ref_es=%q) for requested code %q", layer.Key, s.IDRef, s.IDRefES, code)}
+		}
+	}
+	return nil
+}
+
+func validateSearchFilterMatches(layer LayerInfo, filters map[string]string, sites []SiteRecord) error {
+	for i, s := range sites {
+		if wantType, ok := filters["type"]; ok && wantType != "" {
+			if !strings.EqualFold(s.DesignationCode, wantType) {
+				return &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s search feature[%d] returned figura=%q, violating requested type=%q", layer.Key, i, s.DesignationCode, wantType)}
+			}
+		}
+		if wantScope, ok := filters["scope"]; ok && wantScope != "" {
+			if !strings.EqualFold(s.Scope, wantScope) {
+				return &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s search feature[%d] returned ambito=%q, violating requested scope=%q", layer.Key, i, s.Scope, wantScope)}
+			}
+		}
+		if wantQuery, ok := filters["query"]; ok && wantQuery != "" {
+			if !containsFolded(s.Name, wantQuery) {
+				return &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s search feature[%d] returned nombre=%q, violating requested query=%q", layer.Key, i, s.Name, wantQuery)}
+			}
+		}
+		if wantDesig, ok := filters["designation"]; ok && wantDesig != "" {
+			if !containsFolded(s.Designation, wantDesig) {
+				return &UpstreamError{Message: fmt.Sprintf("IEPNB WFS %s search feature[%d] returned figura=%q, violating requested designation=%q", layer.Key, i, s.Designation, wantDesig)}
+			}
+		}
+	}
+	return nil
 }
 
 func countMetadataWarnings(label string, col *parsedCollection) []string {
@@ -910,6 +1012,9 @@ func (c *Client) doSingleGET(ctx context.Context, endpoint, routeLabel, accept s
 		if isMalformedRedirectError(err) {
 			return nil, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("upstream returned malformed redirect target on %s", routeLabel)}}
 		}
+		if isPermanentTLSError(err) {
+			return nil, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("TLS verification failed fetching %s", routeLabel)}}
+		}
 		var netErr net.Error
 		if errors.As(err, &netErr) && netErr.Timeout() {
 			return nil, 0, context.DeadlineExceeded
@@ -969,6 +1074,9 @@ func (c *Client) doSingleGET(ctx context.Context, endpoint, routeLabel, accept s
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, -1, ctx.Err()
+		}
+		if isCorruptCompressionError(err) {
+			return nil, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("corrupt compressed response reading %s", routeLabel)}}
 		}
 		return nil, 0, &UpstreamError{Message: fmt.Sprintf("interrupted response reading %s", routeLabel)}
 	}
@@ -1065,7 +1173,11 @@ func parseOWSExceptionXML(raw []byte) string {
 		if se.Name.Local == "ExceptionText" || se.Name.Local == "ServiceException" {
 			var text string
 			if err := dec.DecodeElement(&text, &se); err == nil {
-				cleaned := cleanSingleLine(redactUpstreamDiagnosticText(text), maxExceptionMessageRunes)
+				// Normalize BiDi/control characters BEFORE redaction so control characters cannot
+				// split URLs/parameters during redaction and reassemble them afterward.
+				normalized := normalizeDiagnosticControls(text)
+				redacted := redactUpstreamDiagnosticText(normalized)
+				cleaned := cleanSingleLine(redacted, maxExceptionMessageRunes)
 				if cleaned == "" {
 					continue
 				}
@@ -1095,12 +1207,63 @@ func parseOWSExceptionXML(raw []byte) string {
 	return out
 }
 
+func normalizeDiagnosticControls(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if isBiDiOrLineSep(r) || isInvisibleOrFillerRune(r) {
+			continue
+		}
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 func redactUpstreamDiagnosticText(s string) string {
 	out := redactURLRe.ReplaceAllString(s, "[redacted-url]")
+	out = redactSchemeRelURLRe.ReplaceAllString(out, "$1[redacted-url]")
 	out = redactCredRe.ReplaceAllString(out, "[redacted-credentials]")
+	out = redactFilterRe.ReplaceAllString(out, "$1=[redacted]")
+	out = redactBBoxRe.ReplaceAllString(out, "bbox=[redacted]")
 	out = redactSecretRe.ReplaceAllString(out, "$1=[redacted]")
 	out = redactQueryRe.ReplaceAllString(out, "?[redacted-query]")
 	return out
+}
+
+func isPermanentTLSError(err error) bool {
+	var (
+		unknownAuth   x509.UnknownAuthorityError
+		certInvalid   x509.CertificateInvalidError
+		hostErr       x509.HostnameError
+		sysRootsErr   x509.SystemRootsError
+		constraintErr x509.ConstraintViolationError
+		critExtErr    x509.UnhandledCriticalExtension
+		recordHdrErr  tls.RecordHeaderError
+		certVerifyErr *tls.CertificateVerificationError
+	)
+	if errors.As(err, &unknownAuth) ||
+		errors.As(err, &certInvalid) ||
+		errors.As(err, &hostErr) ||
+		errors.As(err, &sysRootsErr) ||
+		errors.As(err, &constraintErr) ||
+		errors.As(err, &critExtErr) ||
+		errors.As(err, &recordHdrErr) ||
+		errors.As(err, &certVerifyErr) {
+		return true
+	}
+	return false
+}
+
+func isCorruptCompressionError(err error) bool {
+	if errors.Is(err, gzip.ErrHeader) || errors.Is(err, gzip.ErrChecksum) {
+		return true
+	}
+	var flateErr flate.CorruptInputError
+	return errors.As(err, &flateErr)
 }
 
 func cleanSingleLine(s string, maxRunes int) string {

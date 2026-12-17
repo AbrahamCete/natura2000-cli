@@ -160,9 +160,25 @@ func formatTriStateBool(v *bool) string {
 	return "NO (0 bbox matches across both RN2000 and ENP layers)"
 }
 
+func writeSourceFooterHuman(buf *bytes.Buffer, src iepnb.SourceInfo) {
+	fmt.Fprintln(buf)
+	if src.LocalTestOverride {
+		fmt.Fprintln(buf, "Notice:  LOCAL TEST DATA (NATURA2000_BASE_URL loopback override; not live MITECO IEPNB)")
+	}
+	fmt.Fprintf(buf, "Source:  %s (%s) — %s\n", sanitizeText(src.Name), sanitizeText(src.URL), sanitizeText(src.Service))
+	if src.LicenseURL != "" {
+		fmt.Fprintf(buf, "License: %s (%s)\n", sanitizeText(src.License), sanitizeText(src.LicenseURL))
+	} else {
+		fmt.Fprintf(buf, "License: %s\n", sanitizeText(src.License))
+	}
+	if src.ReuseNoticeURL != "" {
+		fmt.Fprintf(buf, "Reuse:   %s\n", sanitizeText(src.ReuseNoticeURL))
+	}
+}
+
 func renderLayersHuman(ctx context.Context, w io.Writer, res *iepnb.LayersResult) error {
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "MITECO IEPNB GeoServer WFS 2.0.0 Layers (%d) — %s\n", res.Count, sanitizeText(res.Source.License))
+	fmt.Fprintf(&buf, "MITECO IEPNB GeoServer WFS 2.0.0 Layers (%d)\n", res.Count)
 	fmt.Fprintf(&buf, "%-8s  %-20s  %-24s  %6s  %s\n", "KEY", "WFS LAYER", "ENDPOINT", "SITES", "DESCRIPTION")
 	for _, l := range res.Layers {
 		fmt.Fprintf(&buf, "%-8s  %-20s  %-24s  %6d  %s\n",
@@ -173,6 +189,7 @@ func renderLayersHuman(ctx context.Context, w io.Writer, res *iepnb.LayersResult
 			sanitizeText(l.Description),
 		)
 	}
+	writeSourceFooterHuman(&buf, res.Source)
 	return writeBytesContext(ctx, w, buf.Bytes())
 }
 
@@ -214,6 +231,7 @@ func renderCheckPointHuman(ctx context.Context, w io.Writer, res *iepnb.CheckPoi
 		)
 	}
 	fmt.Fprintf(&buf, "\nDisclaimer: %s\n", sanitizeText(res.Disclaimer))
+	writeSourceFooterHuman(&buf, res.Source)
 	return writeBytesContext(ctx, w, buf.Bytes())
 }
 
@@ -237,8 +255,10 @@ func renderSearchHuman(ctx context.Context, w io.Writer, res *iepnb.SearchResult
 		fmt.Fprintf(&buf, "Warning:   %s\n", sanitizeText(warn))
 	}
 	if len(res.Sites) == 0 {
-		if res.NumberMatched == nil || res.Truncated {
+		if res.NumberMatched == nil {
 			fmt.Fprintln(&buf, "No sites were returned, and WFS did not report a verified match count.")
+		} else if *res.NumberMatched > 0 || res.Truncated {
+			fmt.Fprintf(&buf, "No sites were returned in this page, but WFS indicates matches exist or pagination continues (matched: %d).\n", *res.NumberMatched)
 		} else {
 			fmt.Fprintln(&buf, "No protected sites matched the requested filters.")
 		}
@@ -255,6 +275,7 @@ func renderSearchHuman(ctx context.Context, w io.Writer, res *iepnb.SearchResult
 			)
 		}
 	}
+	writeSourceFooterHuman(&buf, res.Source)
 	return writeBytesContext(ctx, w, buf.Bytes())
 }
 
@@ -284,6 +305,7 @@ func renderSiteLookupHuman(ctx context.Context, w io.Writer, res *iepnb.SiteLook
 			fmt.Fprintf(&buf, "Description:  %s\n", truncate(sanitizeText(s.Description), 240))
 		}
 	}
+	writeSourceFooterHuman(&buf, res.Source)
 	return writeBytesContext(ctx, w, buf.Bytes())
 }
 
