@@ -37,8 +37,23 @@ jobs:
       - name: Test with race detector
         run: go test -race -cover -count=1 ./...
 
+      - name: Compile Windows test binaries for all packages
+        run: |
+          out="$(mktemp -d)"
+          for pkg in $(go list ./...); do
+            name=$(printf '%s' "$pkg" | tr '/.' '__')
+            GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -c -o "$out/${name}.test.exe" "$pkg"
+          done
+          ls -l "$out"
+
       - name: Cross-compile all release targets
         run: |
           for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
             GOOS="${target%/*}" GOARCH="${target#*/}" CGO_ENABLED=0 go build -o /dev/null ./cmd/natura2000
           done
+
+      - name: Docs and dependency checks
+        run: |
+          lines=$(wc -l < docs/reforma-digital-README.md)
+          test "$lines" -ge 45 && test "$lines" -le 58
+          test "$(grep -c '^require' go.mod || true)" -eq 0
