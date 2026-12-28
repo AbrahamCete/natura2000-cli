@@ -108,10 +108,10 @@ func TestMCPLifecycleToolsAndReadOnlyAnnotations(t *testing.T) {
 		t.Fatal("expected ping success")
 	}
 
-	// Verify all 5 tools and read-only annotations
+	// Verify all 10 tools and read-only annotations
 	toolsList := byID[4]["result"].(map[string]any)["tools"].([]any)
-	if len(toolsList) != 5 {
-		t.Fatalf("expected 5 tools, got %d", len(toolsList))
+	if len(toolsList) != 10 {
+		t.Fatalf("expected 10 tools, got %d", len(toolsList))
 	}
 	for _, rawT := range toolsList {
 		td := rawT.(map[string]any)

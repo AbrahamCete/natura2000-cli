@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/AbrahamCete/natura2000-cli/internal/forestry"
 	"github.com/AbrahamCete/natura2000-cli/internal/iepnb"
 )
 
@@ -1993,7 +1994,7 @@ func listTools() []toolDefinition {
 		IdempotentHint:  true,
 		OpenWorldHint:   true,
 	}
-	return []toolDefinition{
+	return append([]toolDefinition{
 		{
 			Name:        "natura2000_check_point",
 			Description: "Concurrently screen a WGS84 point in Spain (lat [26, 45], lon [-20, 6]) against both MITECO IEPNB Red Natura 2000 (RN2000:rn2000_2024) and Espacios Naturales Protegidos (ENP:enp_2024) via WFS 2.0.0 CRS:84 bounding-box screening. Informational envelope screening only — NOT a legal protected-area boundary certificate.",
@@ -2056,7 +2057,7 @@ func listTools() []toolDefinition {
 		},
 		{
 			Name:        "natura2000_list_layers",
-			Description: "List the 2 verified MITECO IEPNB GeoServer WFS 2.0.0 layers (RN2000:rn2000_2024 and ENP:enp_2024, CC-BY 4.0) without making network requests.",
+			Description: "List the 2 verified MITECO IEPNB GeoServer WFS 2.0.0 protected-area layers (RN2000:rn2000_2024 and ENP:enp_2024, CC-BY 4.0) and, under forestry, the 7 forest, drove-road, wetland, designation, and IFN4 layers with their coverage, without making network requests.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -2064,7 +2065,7 @@ func listTools() []toolDefinition {
 			},
 			Annotations: ro,
 		},
-	}
+	}, forestryToolDefinitions(ro)...)
 }
 
 func parseStrictArgs(raw json.RawMessage, allowed map[string]bool) (map[string]json.RawMessage, error) {
@@ -2280,7 +2281,7 @@ func handleToolCall(ctx context.Context, client *iepnb.Client, limiter *toolRate
 		if _, err := parseStrictArgs(rawArgs, map[string]bool{}); err != nil {
 			return invalidParamsError(id, err.Error())
 		}
-		return toolJSONResponse(id, client.ListLayers(), false)
+		return toolJSONResponse(id, forestry.New(client).Catalog(), false)
 
 	case "natura2000_check_point":
 		fields, err := parseStrictArgs(rawArgs, map[string]bool{
@@ -2458,6 +2459,9 @@ func handleToolCall(ctx context.Context, client *iepnb.Client, limiter *toolRate
 		return toolJSONResponse(id, res, false)
 
 	default:
+		if resp, ok := callForestryTool(ctx, client, limiter, id, toolName, rawArgs); ok {
+			return resp
+		}
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: fmt.Sprintf("unknown tool: %s", toolName)}}
 	}
 }

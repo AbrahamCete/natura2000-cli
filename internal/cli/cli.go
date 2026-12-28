@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/AbrahamCete/natura2000-cli/internal/forestry"
 	"github.com/AbrahamCete/natura2000-cli/internal/iepnb"
 )
 
@@ -150,6 +151,16 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return a.runENP(ctx, rest)
 	case "site":
 		return a.runSite(ctx, rest)
+	case "forests":
+		return a.runForests(ctx, rest)
+	case "vias":
+		return a.runVias(ctx, rest)
+	case "wetlands":
+		return a.runWetlands(ctx, rest)
+	case "designations":
+		return a.runDesignations(ctx, rest)
+	case "inventory":
+		return a.runInventory(ctx, rest)
 	case "mcp":
 		return a.runMCP(ctx, rest)
 	default:
@@ -216,7 +227,7 @@ func (a *App) runLayers(ctx context.Context, args []string) int {
 	if len(pos) > 0 {
 		return writeErrorContext(ctx, a.Stderr, human, &iepnb.ValidationError{Message: fmt.Sprintf("unexpected argument %q", pos[0])})
 	}
-	res := a.Client.ListLayers()
+	res := forestry.New(a.Client).Catalog()
 	if human {
 		if err := renderLayersHuman(ctx, a.Stdout, res); err != nil {
 			return writeErrorContext(ctx, a.Stderr, true, err)
@@ -622,7 +633,7 @@ func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags, numFlags m
 }
 
 func writeUsageContext(ctx context.Context, w io.Writer) error {
-	const usage = `natura2000 — Spain MITECO IEPNB Red Natura 2000 & ENP Protected Areas CLI + MCP server
+	const usage = `natura2000 — Spain MITECO IEPNB Red Natura 2000, ENP, Forest, Drove Road & Wetland CLI + MCP server
 
 Usage:
   natura2000 <command> [flags]
@@ -632,6 +643,11 @@ Commands:
   rn2000 [--query <q>] [--type <t>] [--scope s]  Search Red Natura 2000 sites (RN2000:rn2000_2024, 1,862 sites)
   enp [--query <q>] [--designation <d>]          Search Espacios Naturales Protegidos (ENP:enp_2024, 1,934 areas)
   site <code> [--dataset <all|rn2000|enp>]       Look up an exact site code (e.g. ES0000024, ES702001)
+  forests [--name <n>] [--province <p>] [--mup]  Search forest properties and the public-utility catalogue (MUP)
+  vias [--province <p>] [--type <t>]             Search drove roads (vías pecuarias, RGVP)
+  wetlands [--name <n>] [--region <r>]           Search the Spanish Wetland Inventory (IEZH)
+  designations [--type <ramsar|mab|geopark>]     Search Ramsar sites, biosphere reserves, and geoparks
+  inventory [--province <p>] [--species <s>]     Search Fourth National Forest Inventory plots (IFN4)
   layers                                         List supported MITECO IEPNB GeoServer WFS 2.0.0 layers
   mcp                                            Run read-only JSON-RPC 2.0 MCP server over stdio
   version                                        Print CLI version
@@ -645,7 +661,7 @@ Exit codes:
   0  Success (including verified 0-match point screening or search queries)
   1  Upstream, network, HTTP error, rate-limit (403/429), malformed/XML response, or stdout write error
   2  Invalid arguments, flags, CQL filters, coordinates, or invalid NATURA2000_BASE_URL
-  3  Site code not found on verified empty lookup ('site')
+  3  Site code not found on verified empty lookup ('site'), or no forestry record has the --code
 `
 	return writeBytesContext(ctx, w, []byte(usage))
 }
@@ -671,7 +687,8 @@ func commandHelpText(cmd string) (string, bool) {
 			"Exits with code 3 (not_found) when GeoServer verifies 0 matches.\n", true
 	case "layers":
 		return "Usage: natura2000 layers [--human]\n" +
-			"List the 2 verified MITECO IEPNB GeoServer WFS 2.0.0 layers (CC-BY 4.0) without making network requests.\n", true
+			"List the 2 verified protected-area layers and the 7 forestry layers (including IFN4 plots) of the\n" +
+			"MITECO IEPNB GeoServer WFS 2.0.0 (CC-BY 4.0), with their coverage, without making network requests.\n", true
 	case "mcp":
 		return "Usage: natura2000 mcp\n" +
 			"Run the strictly read-only JSON-RPC 2.0 MCP server over stdin/stdout.\n", true
@@ -680,8 +697,10 @@ func commandHelpText(cmd string) (string, bool) {
 			"Print the CLI version.\n", true
 	case "help":
 		return "Usage: natura2000 help [command]\n" +
-			"Show general usage or detailed help for one command (check, rn2000, enp, site, layers, mcp, version, help).\n", true
+			"Show general usage or detailed help for one command (check, rn2000, enp, site, forests, vias, wetlands,\n" +
+			"designations, inventory, layers, mcp, version, help).\n", true
 	default:
-		return "", false
+		text, ok := forestryHelp[cmd]
+		return text, ok
 	}
 }

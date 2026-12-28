@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/AbrahamCete/natura2000-cli/internal/forestry"
 	"github.com/AbrahamCete/natura2000-cli/internal/iepnb"
 )
 
@@ -176,7 +177,7 @@ func writeSourceFooterHuman(buf *bytes.Buffer, src iepnb.SourceInfo) {
 	}
 }
 
-func renderLayersHuman(ctx context.Context, w io.Writer, res *iepnb.LayersResult) error {
+func renderLayersHuman(ctx context.Context, w io.Writer, res *forestry.Catalog) error {
 	var buf bytes.Buffer
 	fmt.Fprintf(&buf, "MITECO IEPNB GeoServer WFS 2.0.0 Layers (%d)\n", res.Count)
 	fmt.Fprintf(&buf, "%-8s  %-20s  %-24s  %6s  %s\n", "KEY", "WFS LAYER", "ENDPOINT", "SITES", "DESCRIPTION")
@@ -189,6 +190,7 @@ func renderLayersHuman(ctx context.Context, w io.Writer, res *iepnb.LayersResult
 			sanitizeText(l.Description),
 		)
 	}
+	writeForestryLayers(&buf, res.Forestry)
 	writeSourceFooterHuman(&buf, res.Source)
 	return writeBytesContext(ctx, w, buf.Bytes())
 }

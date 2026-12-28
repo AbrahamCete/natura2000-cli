@@ -37,7 +37,7 @@ const (
 	maxExceptionMessages     = 3
 	maxExceptionMessageRunes = 160
 	maxExceptionTotalRunes   = 240
-	userAgent                = "natura2000-cli/0.1 (+https://github.com/AbrahamCete/natura2000-cli)"
+	userAgent                = "natura2000-cli/0.2 (+https://github.com/AbrahamCete/natura2000-cli)"
 )
 
 var (
@@ -262,6 +262,24 @@ type Client struct {
 	retryDelay       time.Duration
 	nowFunc          func() time.Time
 	maxResponseBytes int64
+	explain          ExceptionParser // nil selects the built-in XML ExceptionReport parser
+}
+
+// ExceptionParser extracts a redacted message from an OWS exception body (XML or JSON). It
+// reports false when the body is not an exception report.
+type ExceptionParser func(body []byte) (string, bool)
+
+// pinHTTP1 offers only HTTP/1.1 through ALPN. IEPNB negotiates no other protocol, so this keeps
+// one tested transport path if that ever changes.
+func pinHTTP1(tr *http.Transport) {
+	cfg := &tls.Config{}
+	if tr.TLSClientConfig != nil {
+		cfg = tr.TLSClientConfig.Clone()
+	}
+	cfg.NextProtos = []string{"http/1.1"}
+	tr.TLSClientConfig = cfg
+	tr.ForceAttemptHTTP2 = false
+	tr.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 }
 
 // NewClient constructs a hardened read-only MITECO IEPNB GeoServer WFS client.
@@ -279,6 +297,7 @@ func NewClient(opts ...ClientOption) *Client {
 	}
 	if c.httpClient == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
+		pinHTTP1(tr)
 		if c.loopbackOverride {
 			// Never route validated loopback overrides through HTTP(S)_PROXY
 			// and enforce a loopback-only dialer.
@@ -418,9 +437,26 @@ func sameWFSQuerySet(origRaw, targetRaw string) bool {
 	return true
 }
 
+// LocalTestOverride reports whether responses come from somewhere other than the official origin.
+func (c *Client) LocalTestOverride() bool {
+	return c.loopbackOverride || c.baseURL != DefaultBaseURL
+}
+
+// Now returns the client clock.
+func (c *Client) Now() time.Time { return c.nowFunc() }
+
+// FetchWFS performs one read-only GetFeature request against another IEPNB WFS route with the
+// same transport, redirect, retry, and size guards as the protected-area queries. explain is
+// also applied to JSON exception reports, which GeoServer can send with HTTP 200.
+func (c *Client) FetchWFS(ctx context.Context, path string, q url.Values, routeLabel string, explain ExceptionParser) ([]byte, error) {
+	scoped := *c
+	scoped.explain = explain
+	return scoped.getWFSJSONObject(ctx, strings.TrimRight(c.baseURL, "/")+path+"?"+q.Encode(), routeLabel)
+}
+
 func (c *Client) sourceInfo() SourceInfo {
 	s := sourceIEPNB
-	if c.loopbackOverride || c.baseURL != DefaultBaseURL {
+	if c.LocalTestOverride() {
 		s.LocalTestOverride = true
 		s.Service = "GeoServer WFS 2.0.0 (OGC) — normalized non-geometry extract [local test override]"
 	}
@@ -1053,7 +1089,7 @@ func (c *Client) doSingleGET(ctx context.Context, endpoint, routeLabel, accept s
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		if msg := readBoundedOWSException(resp.Body, resp.Header.Get("Content-Type")); msg != "" {
+		if msg := c.readException(resp); msg != "" {
 			return nil, -1, &nonRetryableError{err: &UpstreamError{
 				StatusCode: resp.StatusCode,
 				Message:    fmt.Sprintf("IEPNB WFS exception on %s (HTTP %d): %s", routeLabel, resp.StatusCode, msg),
@@ -1092,13 +1128,22 @@ func (c *Client) doSingleGET(ctx context.Context, endpoint, routeLabel, accept s
 		return nil, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("IEPNB WFS response for %s was empty", routeLabel)}}
 	}
 
+	if c.explain != nil {
+		if msg, ok := c.explain(trimmed); ok {
+			return nil, -1, &nonRetryableError{err: &UpstreamError{
+				StatusCode: resp.StatusCode,
+				Message:    fmt.Sprintf("IEPNB WFS exception on %s: %s", routeLabel, msg),
+			}}
+		}
+	}
+
 	// GeoServer may return HTTP 200 with an XML ExceptionReport on certain WFS faults.
 	if trimmed[0] == '<' {
 		xmlSlice := trimmed
 		if len(xmlSlice) > maxExceptionBodyBytes {
 			xmlSlice = xmlSlice[:maxExceptionBodyBytes]
 		}
-		if msg := parseOWSExceptionXML(xmlSlice); msg != "" {
+		if msg := parseOWSExceptionXML(xmlSlice); msg != "" && c.explain == nil {
 			return nil, -1, &nonRetryableError{err: &UpstreamError{
 				StatusCode: resp.StatusCode,
 				Message:    fmt.Sprintf("IEPNB WFS exception on %s: %s", routeLabel, msg),
@@ -1142,6 +1187,16 @@ func sanitizeRetryAfterHeader(raw string) string {
 		return t.UTC().Format(http.TimeFormat)
 	}
 	return ""
+}
+
+func (c *Client) readException(resp *http.Response) string {
+	if c.explain == nil {
+		return readBoundedOWSException(resp.Body, resp.Header.Get("Content-Type"))
+	}
+	// A partial error body is still useful, so a read error is ignored here.
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxExceptionBodyBytes))
+	msg, _ := c.explain(body)
+	return msg
 }
 
 func readBoundedOWSException(r io.Reader, contentType string) string {

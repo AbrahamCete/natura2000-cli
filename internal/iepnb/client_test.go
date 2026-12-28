@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -493,4 +494,16 @@ func TestRedirectGuardAndOWSExceptionRedaction(t *testing.T) {
 			t.Fatalf("expected safety limit error, got %v", err)
 		}
 	})
+}
+
+func TestTransportOffersOnlyHTTP1(t *testing.T) {
+	for _, c := range []*Client{NewClient(), NewClient(WithBaseURL("https://localhost:8443"))} {
+		tr := c.httpClient.Transport.(*http.Transport)
+		if tr.TLSClientConfig == nil || !slices.Equal(tr.TLSClientConfig.NextProtos, []string{"http/1.1"}) || tr.TLSClientConfig.InsecureSkipVerify {
+			t.Errorf("TLS config = %+v", tr.TLSClientConfig)
+		}
+		if tr.ForceAttemptHTTP2 || tr.TLSNextProto == nil || len(tr.TLSNextProto) != 0 {
+			t.Error("the transport can still negotiate HTTP/2")
+		}
+	}
 }
